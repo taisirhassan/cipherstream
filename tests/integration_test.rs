@@ -1,237 +1,137 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-// Use a static counter to generate unique port numbers
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(10000);
-
-// Struct to hold node info for cleanup
+/// A running node, which is stopped when this is dropped
 struct TestNode {
     process: Child,
-    data_dir: String,
-    port: u16,
-    peer_id: Arc<Mutex<Option<String>>>,
+    /// What the node logs. This ends when the node exits.
+    log: Receiver<String>,
 }
 
 impl Drop for TestNode {
     fn drop(&mut self) {
-        // Print a message so we know cleanup is happening
-        println!(
-            "Cleaning up node with port {} and data dir {}",
-            self.port, self.data_dir
-        );
-
-        // Ensure the process is terminated
         let _ = self.process.kill();
         let _ = self.process.wait();
-
-        // Sleep a moment to ensure ports are released
-        sleep(Duration::from_millis(500));
-
-        // Clean up data directory
-        let _ = fs::remove_dir_all(&self.data_dir);
     }
 }
 
-// Integration test for peer discovery and file transfer
-#[tokio::test]
-#[ignore] // TODO: Re-implement this test with the new modular network architecture
-async fn test_peer_discovery_and_transfer() {
-    // Pre-build the binary to avoid compile time in child processes
-    let _ = std::process::Command::new("cargo")
-        .args(["build"]) // avoid -q for broader compatibility
-        .status()
-        .expect("Failed to build project before integration test");
-    // Create test files and directories
+impl TestNode {
+    /// Start a node and wait until it accepts connections
+    fn start(dir: &Path) -> Self {
+        let port = TcpListener::bind("0.0.0.0:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+
+        let mut process = cipherstream(dir)
+            .env("RUST_LOG", "info,libp2p_swarm=warn")
+            .args(["start", "--port", &port.to_string(), "--data-dir", "."])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Failed to start node");
+
+        let stdout = BufReader::new(process.stdout.take().unwrap());
+        let (sender, log) = channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                println!("[Node {port}]: {line}");
+                // Keep reading if the test is over, so that the node never blocks
+                let _ = sender.send(line);
+            }
+        });
+
+        Self { process, log }
+    }
+
+    /// Wait until the node logs `text`, and return what follows it on that line
+    fn wait_for(&self, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // Fails when the time is up, but also as soon as the node exits
+            let line = self
+                .log
+                .recv_timeout(remaining)
+                .unwrap_or_else(|e| panic!("node did not log {text:?}: {e}"));
+            if let Some((_, rest)) = line.split_once(text) {
+                return rest.trim().to_string();
+            }
+        }
+    }
+}
+
+/// The program under test, running in `dir` so that its files end up there
+fn cipherstream(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cipherstream"));
+    command.current_dir(dir);
+    // The caller's settings could name a real database, or change the log
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("CIPHERSTREAM_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+// Two separate nodes have to find each other. Sending is only checked as far as
+// it is implemented, unless CIPHERSTREAM_STRICT_E2E=1 is set.
+#[test]
+#[ignore = "starts real nodes, which need multicast to find each other"]
+fn test_peer_discovery_and_transfer() {
+    // Everything the test creates goes in here, and is removed with it. It is
+    // declared before the nodes so that they are stopped first.
+    let dir = tempfile::tempdir().unwrap();
     let test_file = "test_file.txt";
-    fs::write(test_file, "This is a test file for integration testing").unwrap();
+    fs::write(
+        dir.path().join(test_file),
+        "This is a test file for integration testing",
+    )
+    .unwrap();
 
-    // Use unique directories for each test run
-    let test_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let sender_dir = dir.path().join("sender");
+    let receiver_dir = dir.path().join("receiver");
+    fs::create_dir(&sender_dir).unwrap();
+    fs::create_dir(&receiver_dir).unwrap();
 
-    let node1_dir = format!("test_data/node1_{}", test_id);
-    let node2_dir = format!("test_data/node2_{}", test_id);
+    // The peer ID is logged first, but only a node that is listening has started
+    let receiver = TestNode::start(&receiver_dir);
+    let receiver_id = receiver.wait_for("Local peer id: ");
+    receiver.wait_for("Node started on port");
 
-    fs::create_dir_all(&node1_dir).unwrap_or_default();
-    fs::create_dir_all(&node2_dir).unwrap_or_default();
+    let sender = TestNode::start(&sender_dir);
+    let sender_id = sender.wait_for("Local peer id: ");
+    sender.wait_for("Node started on port");
 
-    println!("Test directories: {} and {}", node1_dir, node2_dir);
+    sender.wait_for(&format!("Connected to peer: {receiver_id}"));
+    receiver.wait_for(&format!("Connected to peer: {sender_id}"));
 
-    // Start node 2 first (receiver)
-    let node2 = start_node(&node2_dir);
-
-    // Wait for node2 to initialize and get its peer ID
-    let mut attempts = 0;
-    let max_attempts = 120; // Allow up to ~60s for first-time startup/compilation
-    let mut peer_id = String::new();
-
-    while attempts < max_attempts {
-        sleep(Duration::from_millis(500)); // Shorter sleep intervals
-        let lock = node2.peer_id.lock().unwrap();
-        if let Some(id) = &*lock {
-            peer_id = id.clone();
-            break;
-        }
-        attempts += 1;
-    }
-
-    if peer_id.is_empty() {
-        panic!("Failed to get peer ID for node2 after multiple attempts");
-    }
-
-    println!("Using node2 peer ID: {}", peer_id);
-
-    // Start node 1 (sender)
-    let node1 = start_node(&node1_dir);
-
-    // Wait for node1 to initialize
-    let mut attempts = 0;
-    while attempts < max_attempts {
-        sleep(Duration::from_millis(500));
-        let lock = node1.peer_id.lock().unwrap();
-        if lock.is_some() {
-            break;
-        }
-        attempts += 1;
-    }
-
-    // Wait for discovery to happen
-    println!("Waiting for peer discovery...");
-    sleep(Duration::from_secs(10));
-
-    // Print the peer ID to make debugging easier
-    println!("Sending file to peer: {}", peer_id);
-
-    // Use the relative path to the test directory for verification later
-    let downloaded_file = format!("{}/downloads/{}", &node2_dir, test_file);
-
-    // Send file from node1 to node2
-    let output = Command::new("cargo")
-        .args(["run", "--", "send", "--file", test_file, "--peer", &peer_id])
+    let output = cipherstream(dir.path())
+        .args(["send", "--file", test_file, "--peer", &receiver_id])
         .output()
         .expect("Failed to send file");
-
-    assert!(output.status.success(), "File transfer command failed");
-
-    // Quick sanity: current implementation logs that transfer is prepared
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "send failed: {stdout}");
     assert!(
-        combined.contains("File transfer command prepared"),
-        "Expected confirmation log not found in output. Got: {}",
-        combined
+        stdout.contains("File transfer command prepared"),
+        "unexpected output of send: {stdout}"
     );
 
-    // For CI: only enforce end-to-end receive check when explicitly requested
     if std::env::var("CIPHERSTREAM_STRICT_E2E").as_deref() == Ok("1") {
-        // Wait longer for file to be processed
-        println!("Waiting for file transfer to complete...");
-        let mut transfer_success = false;
-        for _ in 0..60 {
-            sleep(Duration::from_secs(1));
-            if Path::new(&downloaded_file).exists() {
-                transfer_success = true;
-                break;
-            }
+        let received = receiver_dir.join("downloads").join(test_file);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !received.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "file was not received at {}",
+                received.display()
+            );
+            sleep(Duration::from_millis(200));
         }
-
-        // Verify file exists in download directory of node2
-        assert!(
-            transfer_success,
-            "File was not received by node2. Expected at {}",
-            downloaded_file
-        );
-    }
-
-    // Clean up - the Drop trait will handle process cleanup
-    fs::remove_file(test_file).unwrap_or_default();
-
-    // Ensure we keep references to the nodes until the end of the test
-    drop(node1);
-    drop(node2);
-
-    // Sleep after dropping nodes to ensure ports are released
-    sleep(Duration::from_secs(1));
-}
-
-// Start a node with a random port allocation
-fn start_node(data_dir: &str) -> TestNode {
-    // Get a unique port for this test
-    let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-
-    println!("Starting node on port {} with data dir {}", port, data_dir);
-
-    let peer_id = Arc::new(Mutex::new(None::<String>));
-    let peer_id_clone = peer_id.clone();
-
-    // Use a specific port to avoid conflicts
-    let mut cmd = Command::new("cargo");
-    cmd.env("RUST_LOG", "info,libp2p_swarm=warn");
-    cmd.args([
-        "run",
-        "--",
-        "start",
-        "--port",
-        &port.to_string(),
-        "--data-dir",
-        data_dir,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut process = cmd.spawn().expect("Failed to start node");
-
-    // Create a thread to read the node's output to extract peer ID
-    if let Some(stdout) = process.stdout.take() {
-        let handler_clone = peer_id_clone.clone();
-
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                println!("[Node]: {}", line);
-
-                // Extract peer ID from the log line
-                if let (true, Some(id)) = (
-                    line.contains("Local peer id:"),
-                    line.split("Local peer id:")
-                        .nth(1)
-                        .map(|s| s.trim().to_string()),
-                ) {
-                    let mut lock = handler_clone.lock().unwrap();
-                    *lock = Some(id);
-                }
-            }
-        });
-    }
-
-    // Also capture stderr
-    if let Some(stderr) = process.stderr.take() {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                println!("[Node Error]: {}", line);
-            }
-        });
-    }
-
-    // Give node a moment to start up
-    sleep(Duration::from_secs(1));
-
-    TestNode {
-        process,
-        data_dir: data_dir.to_string(),
-        port,
-        peer_id,
     }
 }

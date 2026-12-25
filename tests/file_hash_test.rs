@@ -64,27 +64,6 @@ async fn test_hash_empty_file() {
 }
 
 #[tokio::test]
-async fn test_hash_module_function() {
-    // Create a temporary file with known content
-    let mut temp_file = NamedTempFile::new().unwrap();
-    let test_content = b"Testing the hash module function";
-    temp_file.write_all(test_content).unwrap();
-
-    // Compute the hash using the module function
-    let hash = crypto::hash::compute_file_hash(temp_file.path())
-        .await
-        .expect("Failed to compute file hash using module function");
-
-    // Compute the hash using the main function for comparison
-    let main_hash = crypto::compute_file_hash(temp_file.path())
-        .await
-        .expect("Failed to compute file hash using main function");
-
-    // The hashes should be identical since they use the same algorithm
-    assert_eq!(hash, main_hash);
-}
-
-#[tokio::test]
 async fn test_nonexistent_file_hash() {
     // Try to compute hash of a non-existent file
     let result = crypto::compute_file_hash("/nonexistent/file/path.txt").await;

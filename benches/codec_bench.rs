@@ -1,7 +1,8 @@
 use cipherstream::file_transfer::{FileTransferCodec, FileTransferProtocol, ProtocolRequest};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use futures::io::Cursor;
 use libp2p::request_response::Codec;
+use std::hint::black_box;
 
 fn bench_codec_request_roundtrip(c: &mut Criterion) {
     let protocol = FileTransferProtocol::new();

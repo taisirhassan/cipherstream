@@ -4,54 +4,37 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair},
 };
-use std::error::Error;
-use std::fmt;
 use std::path::Path;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
 /// Cryptographic error types
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
     /// Error during encryption operations
+    #[error("Encryption failed")]
     Encryption,
     /// Error during decryption operations
+    #[error("Decryption failed")]
     Decryption,
     /// Invalid key provided
+    #[error("Invalid key")]
     InvalidKey,
     /// Error during signing operations
+    #[error("Signing failed")]
     Signing,
     /// Error during signature verification
+    #[error("Signature verification failed")]
     Verification,
     /// Error during key generation
+    #[error("Key generation failed")]
     KeyGeneration,
     /// I/O error during file operations
-    Io(std::io::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     /// Other cryptographic errors
+    #[error("Crypto error: {0}")]
     Other(String),
-}
-
-impl fmt::Display for CryptoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CryptoError::Encryption => write!(f, "Encryption failed"),
-            CryptoError::Decryption => write!(f, "Decryption failed"),
-            CryptoError::InvalidKey => write!(f, "Invalid key"),
-            CryptoError::Signing => write!(f, "Signing failed"),
-            CryptoError::Verification => write!(f, "Signature verification failed"),
-            CryptoError::KeyGeneration => write!(f, "Key generation failed"),
-            CryptoError::Io(err) => write!(f, "I/O error: {}", err),
-            CryptoError::Other(msg) => write!(f, "Crypto error: {}", msg),
-        }
-    }
-}
-
-impl Error for CryptoError {}
-
-impl From<std::io::Error> for CryptoError {
-    fn from(err: std::io::Error) -> Self {
-        CryptoError::Io(err)
-    }
 }
 
 pub type CryptoResult<T> = Result<T, CryptoError>;
@@ -146,7 +129,8 @@ pub fn verify_signature(message: &[u8], signature: &[u8], public_key: &[u8]) -> 
 pub async fn compute_file_hash<P: AsRef<Path>>(path: P) -> CryptoResult<String> {
     let mut file = File::open(path).await?;
     let mut hasher = digest::Context::new(&SHA256);
-    let mut buffer = [0; 8192];
+    // Every tokio file read is a trip to the blocking pool, so read large blocks.
+    let mut buffer = vec![0u8; 64 * 1024];
 
     loop {
         let bytes_read = file.read(&mut buffer).await?;
@@ -158,22 +142,6 @@ pub async fn compute_file_hash<P: AsRef<Path>>(path: P) -> CryptoResult<String> 
 
     let digest = hasher.finish();
     Ok(hex::encode(digest.as_ref()))
-}
-
-/// Hash submodule for file hashing operations
-pub mod hash {
-    use super::*;
-
-    /// Compute the SHA-256 hash of a file (alias for the main function)
-    pub async fn compute_file_hash<P: AsRef<Path>>(path: P) -> CryptoResult<String> {
-        super::compute_file_hash(path).await
-    }
-
-    /// Compute the SHA-256 hash of data in memory
-    pub fn compute_data_hash(data: &[u8]) -> String {
-        let digest = digest::digest(&SHA256, data);
-        hex::encode(digest.as_ref())
-    }
 }
 
 #[cfg(test)]

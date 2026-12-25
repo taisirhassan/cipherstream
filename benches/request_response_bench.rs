@@ -1,7 +1,8 @@
 use cipherstream::file_transfer::{FileTransferCodec, FileTransferProtocol, ProtocolResponse};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use futures::io::Cursor;
 use libp2p::request_response::Codec;
+use std::hint::black_box;
 
 fn bench_codec_response_roundtrip(c: &mut Criterion) {
     let protocol = FileTransferProtocol::new();
@@ -27,8 +28,7 @@ fn bench_codec_response_roundtrip(c: &mut Criterion) {
             // read phase
             futures::executor::block_on(async {
                 let mut r = Cursor::new(&buf[..]);
-                let _decoded = codec.read_response(&protocol, &mut r).await.unwrap();
-                black_box(());
+                black_box(codec.read_response(&protocol, &mut r).await.unwrap());
             });
         })
     });

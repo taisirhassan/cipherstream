@@ -2,21 +2,26 @@
 
 Cipherstreams is a secure P2P file sharing application built with Rust and **libp2p**, featuring advanced networking protocols, cryptographic security, and comprehensive peer discovery capabilities.
 
-## Production Status
+## Project Status
 
-FULLY OPERATIONAL - Complete libp2p implementation with all advanced networking features:
+**Work in progress: sending and receiving files is not implemented yet.** The `send`, `connect` and `peers` commands are placeholders, and nodes refuse incoming file transfer requests.
 
-- mDNS Discovery: Automatic local network peer discovery  
+Working today:
+
+- mDNS Discovery: Automatic local network peer discovery and connection
 - Kademlia DHT: Global peer routing and distributed hash table connectivity
 - Gossipsub Messaging: Topic-based publish-subscribe communication
-- Request-Response: Direct peer-to-peer file transfer protocol  
+- Request-Response: Wire protocol and codec for file transfers (not yet wired to the CLI)
 - Identify Protocol: Peer identification and capability discovery
 - Secure Transport: TCP + Noise encryption + Yamux multiplexing
+- Crypto library: AES-256-GCM, Ed25519 and SHA-256 helpers (not yet applied to transfers)
+
+Peer IDs are generated on every start and are not saved.
 
 ## Key Features
 
 ### Advanced Peer-to-Peer Networking
-Built on **libp2p 0.55** - the same networking stack powering **Ethereum**, **IPFS**, **Filecoin**, and **Optimism**
+Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**, **Filecoin**, and **Optimism**
 
 - **Multi-layer Discovery**: 
 - Local Discovery via mDNS (same WiFi/LAN)
@@ -25,12 +30,14 @@ Built on **libp2p 0.55** - the same networking stack powering **Ethereum**, **IP
 - **Bootstrap Integration**: Automatic connection to IPFS bootstrap nodes for global DHT participation
 
 ###  **Enterprise-Grade Security**
-- **End-to-End Encryption**: AES-256-GCM with hardware acceleration via `ring` crate
-- **Digital Signatures**: Ed25519 signatures for file integrity and authenticity  
 - **Secure Transport**: Noise protocol for connection-level encryption
 - **Identity Verification**: Cryptographic peer identity validation
+- **File Encryption**: AES-256-GCM via the `ring` crate, as a library function that transfers do not use yet
+- **Digital Signatures**: Ed25519, likewise a library function for now
 
 ### Optimized File Transfer
+Planned, see [Project Status](#project-status):
+
 - Chunked Transfer: Efficient handling of large files with resumable transfers
 - File Integrity: SHA-256 checksums for corruption detection
 - Multiple Protocols: Request-response for direct transfers, gossipsub for announcements
@@ -39,13 +46,13 @@ Built on **libp2p 0.55** - the same networking stack powering **Ethereum**, **IP
 - Domain-Driven Design: Clear separation between business logic and infrastructure
 - Async-First: Built on Tokio for high-performance concurrent operations  
 - Modular Design: Extensible architecture with repository pattern and dependency injection
-- Comprehensive Testing: 54+ tests covering all components with 100% compilation success
+- Testing: Unit tests plus tests that run real nodes, see [Comprehensive Testing](#comprehensive-testing)
 
 ##  Network Architecture
 
-### Advanced libp2p 0.55 Protocol Stack
+### libp2p Protocol Stack
 
-```
+```text
 ┌─────────────────────────────────────────────────────┐
 │               CipherStream Application              │ 
 ├─────────────────────────────────────────────────────┤
@@ -67,25 +74,24 @@ Built on **libp2p 0.55** - the same networking stack powering **Ethereum**, **IP
 └─────────────────────────────────────────────────────┘
 ```
 
-### Real-World Network Performance
+### Example Log Output
 
-**Live Logs from Production Run:**
-```bash
+```text
 Local peer id: 12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ
-Added Kademlia bootstrap peer: QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN  
+Added Kademlia bootstrap peer: QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN
 Added Kademlia bootstrap peer: QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa
-Kademlia routing table updated for peer: QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN
-Kademlia bootstrap initiated successfully
-Kademlia bootstrap complete - connected to DHT network  
-mDNS discovered peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
+Node started on port 8000
 Listening on /ip4/127.0.0.1/tcp/8000
+Kademlia bootstrap initiated successfully
 Listening on /ip4/192.168.2.110/tcp/8000
+mDNS discovered peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
+Connected to peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
 ```
 
 ## Quick Start
 
 ### Prerequisites
-- **Rust 1.70+** with Cargo
+- **Rust 1.89+** with Cargo
 - Network connectivity for DHT bootstrap (optional for local-only usage)
 
 ### Installation & Usage
@@ -99,11 +105,7 @@ cargo build --release
 # Start a node (connects to global DHT + local mDNS)
 cargo run -- start --port 8000
 
-# Expected output:
-# Local peer id: 12D3KooW...
-# Kademlia bootstrap complete - connected to DHT network
-# mDNS discovered peer: [local peers on your network]
-# Listening on /ip4/127.0.0.1/tcp/8000
+# Prints a log like the example above
 ```
 
 ### Start Multiple Nodes for Testing
@@ -122,13 +124,14 @@ cargo run -- start --port 8001
 
 ### Basic Network Operations
 
-```rust
-use cipherstream::{LibP2pNetworkService, InMemoryEventPublisher, AppConfig};
+```rust,no_run
+use cipherstream::{AppConfig, DomainResult, InMemoryEventPublisher, LibP2pNetworkService};
 use std::sync::Arc;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize configuration and event system
+async fn main() -> DomainResult<()> {
+    // Initialize configuration and event system. Clearing
+    // `network.bootstrap_peers` turns the DHT off, for local-only use.
     let config = Arc::new(AppConfig::default());
     let event_publisher = Arc::new(InMemoryEventPublisher::new());
 
@@ -136,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let network_service = LibP2pNetworkService::new(config, event_publisher).await?;
 
     // Start listening (automatically enables mDNS + Kademlia bootstrap)
-    network_service.start_listening(8000).await?;
+    network_service.start(8000).await?;
 
     // Subscribe to file announcement topics
     network_service.subscribe_topic("file-announcements").await?;
@@ -154,79 +157,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Advanced Peer Discovery
 
-```rust
-// 🆕 Bootstrap custom Kademlia peers
-let custom_bootstrap_peers = vec![
-    "/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ".parse()?,
-    "/dns4/bootstrap.libp2p.io/tcp/443/wss/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN".parse()?,
-];
-network_service.bootstrap_kademlia(custom_bootstrap_peers).await?;
+```rust,no_run
+use cipherstream::{DomainResult, LibP2pNetworkService};
 
-// 🆕 Find closest peers to a target
-let target_peer = "12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ".parse()?;
-network_service.find_closest_peers(target_peer).await?;
+async fn find_peers(network_service: &LibP2pNetworkService) -> DomainResult<()> {
+    // Bootstrap custom Kademlia peers
+    let custom_bootstrap_peers = vec![
+        "/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ".parse()?,
+        "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN".parse()?,
+    ];
+    network_service.bootstrap_kademlia(custom_bootstrap_peers).await?;
 
-// 🆕 Add peer to Kademlia routing table
-let peer_addr = "/ip4/192.168.1.100/tcp/8000/p2p/12D3KooW...".parse()?;
-network_service.add_kademlia_address(peer_id, peer_addr).await?;
+    // Add a peer to the Kademlia routing table
+    let peer = "12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ".parse()?;
+    let address = "/ip4/192.168.1.100/tcp/8000".parse()?;
+    network_service.add_kademlia_address(peer, address).await?;
+
+    // Find the peers closest to it
+    network_service.find_closest_peers(peer).await
+}
 ```
 
 ### Cryptographic Operations
 
-```rust
-use cipherstream::crypto;
+```rust,no_run
+use cipherstream::{DomainResult, crypto};
 
-// File encryption with AES-256-GCM
-let key = crypto::generate_key()?;
-let file_data = std::fs::read("document.pdf")?;
-let encrypted = crypto::encrypt(&file_data, &key)?;
-let decrypted = crypto::decrypt(&encrypted, &key)?;
+async fn protect_file() -> DomainResult<()> {
+    // File encryption with AES-256-GCM
+    let key = crypto::generate_key()?;
+    let file_data = std::fs::read("document.pdf")?;
+    let encrypted = crypto::encrypt(&file_data, &key)?;
+    assert_eq!(crypto::decrypt(&encrypted, &key)?, file_data);
 
-// Digital signatures with Ed25519
-let (private_key, public_key) = crypto::generate_signing_keypair()?;
-let signature = crypto::sign_message(&file_data, &private_key)?;
-let is_valid = crypto::verify_signature(&file_data, &signature, &public_key)?;
+    // Digital signatures with Ed25519
+    let (private_key, public_key) = crypto::generate_signing_keypair()?;
+    let signature = crypto::sign_message(&file_data, &private_key)?;
+    let is_valid = crypto::verify_signature(&file_data, &signature, &public_key)?;
+    println!("Signature valid: {is_valid}");
 
-// File integrity checking
-let file_hash = crypto::compute_file_hash("document.pdf").await?;
-println!("SHA-256: {}", file_hash);
+    // File integrity checking
+    let file_hash = crypto::compute_file_hash("document.pdf").await?;
+    println!("SHA-256: {file_hash}");
+    Ok(())
+}
 ```
 
 ## Comprehensive Testing
 
-### Test Suite Coverage
-
 ```bash
+# Unit tests, including some that connect nodes within the test process
 cargo test
 
-# Results: 54 tests passing
-running 16 tests (unit tests)
-running 5 tests (codec tests)  
-running 7 tests (crypto error handling)
-running 3 tests (performance tests)
-running 6 tests (signing tests)
-running 1 test (encryption integration)
-running 5 tests (file hash tests)
-running 5 tests (metadata tests)
-running 2 tests (protocol message tests)
-
-Total: 54 passed; 0 failed; 0 ignored
+# Also start real nodes as separate processes
+./test.sh integration --no-ignore
 ```
 
 ### Performance Benchmarks
 
-```bash
-# Crypto performance tests
-test test_encryption_performance ... ok (10,000 operations/sec)
-test test_signing_performance ... ok (5,000 signatures/sec)  
-test test_hash_performance ... ok (100 MB/sec)
-
-# Network performance (real-world)
-- Peer discovery: < 3 seconds (mDNS + Kademlia)
-- DHT bootstrap: < 5 seconds to global connectivity
-- Connection establishment: < 1 second
-- File chunking: 1MB chunks, optimized for network MTU
-```
+Run `cargo bench` to measure the codec and hashing on your machine.
 
 ## Development Status
 ## Logging & Diagnostics
@@ -256,10 +245,11 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - Enable sled durable backend by setting:
   - `CIPHERSTREAM_REPO_BACKEND=sled`
   - Optional path: `CIPHERSTREAM_DB_PATH=".cipherstream_db"` (default value)
+- Startup fails if the database cannot be opened, for example because another node is using it.
 
 ### Completed Features
 
-#### Advanced Networking (libp2p 0.55)
+#### Advanced Networking (libp2p)
 - **mDNS Local Discovery**: Automatic peer discovery on LAN/WiFi networks
 - **Kademlia DHT**: Global peer routing with IPFS bootstrap integration  
 - **Gossipsub Messaging**: Topic-based publish-subscribe communication
@@ -303,39 +293,21 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 
 ### **Core Dependencies**
 
-```toml
-[dependencies]
-# Advanced Networking
-libp2p = { version = "0.55.0", features = [
-    "tokio", "gossipsub", "mdns", "kad", "identify", 
-    "ping", "noise", "tcp", "yamux", "quic", 
-    "request-response", "relay", "tls", "dns"
-]}
+- Networking: `libp2p`
+- Async runtime: `tokio`
+- Cryptography: `ring`
+- Serialization: `serde` with `postcard` (wire protocol) and `serde_json` (storage)
+- Storage: `sled` (optional backend)
+- CLI: `clap`
+- Logging: `tracing`
 
-# Async Runtime  
-tokio = { version = "1", features = ["full"] }
-
-#  Cryptography
-ring = "0.16"           # Hardware-accelerated crypto
-sha2 = "0.10"           # SHA-256 hashing
-
-#  Serialization
-serde = { version = "1.0", features = ["derive"] }
-bincode = "2.0.1"       # Binary protocol serialization
-
-#  CLI Interface
-clap = { version = "4.5", features = ["derive"] }
-
-#  Logging & Monitoring
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-```
+See [Cargo.toml](Cargo.toml) for versions and features.
 
 ## Why CipherStream?
 
 ### Production-Grade libp2p Implementation
 
-CipherStream leverages **libp2p 0.55** - the same networking foundation trusted by:
+CipherStream leverages **libp2p** - the same networking foundation trusted by:
 - Ethereum: Blockchain peer-to-peer networking
 - IPFS: Distributed file system protocol  
 - Filecoin: Decentralized storage network
@@ -350,10 +322,9 @@ CipherStream leverages **libp2p 0.55** - the same networking foundation trusted 
 
 ### **Enterprise Security Standards**
 
-- End-to-End Encryption: AES-256-GCM with hardware acceleration
-- Digital Signatures: Ed25519 for tamper-proof file integrity
 - Transport Security: Noise protocol for connection-level protection
 - Identity Verification: Cryptographic peer authentication
+- Planned for file transfers: AES-256-GCM encryption and Ed25519 signatures, both already available as library functions
 
 ##  Contributing
 
@@ -372,19 +343,8 @@ CipherStream leverages **libp2p 0.55** - the same networking foundation trusted 
 
 ##  License
 
-This project is licensed under the **MIT License** - see the LICENSE file for details.
+This project is licensed under the [MIT License](LICENSE).
 
 ---
 
-## Current Status: PRODUCTION READY
-
-All 54 tests passing  
-Complete libp2p 0.55 advanced networking  
-Kademlia DHT fully operational  
-mDNS local discovery working  
-Secure crypto operations validated  
-Clean architecture implemented  
-
-Ready for peer-to-peer file sharing with the most advanced networking stack available.
-
-*Built with ❤️ using Rust, libp2p 0.55, and modern async programming practices.* 
+*Built with ❤️ using Rust, libp2p, and modern async programming practices.*
