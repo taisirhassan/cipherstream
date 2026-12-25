@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [ master ]
+  # Also those that build on another pull request
   pull_request:
-    branches: [ master ]
 
 jobs:
   build-test:

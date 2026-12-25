@@ -4,7 +4,7 @@ Cipherstreams is a secure P2P file sharing application built with Rust and **lib
 
 ## Project Status
 
-**Work in progress: sending and receiving files is not implemented yet.** The `send`, `connect` and `peers` commands are placeholders, and nodes refuse incoming file transfer requests.
+**Work in progress: sending and receiving files is not implemented yet.** The `send` command is a placeholder, and nodes refuse incoming file transfer requests.
 
 Working today:
 
@@ -16,7 +16,8 @@ Working today:
 - Secure Transport: TCP + Noise encryption + Yamux multiplexing
 - Crypto library: AES-256-GCM, Ed25519 and SHA-256 helpers (not yet applied to transfers)
 
-Peer IDs are generated on every start and are not saved.
+`start` saves the node's private key in `<data-dir>/identity.key`.
+Restart with the same directory to keep the same peer ID.
 
 ## Key Features
 
@@ -81,9 +82,8 @@ Local peer id: 12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ
 Added Kademlia bootstrap peer: QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN
 Added Kademlia bootstrap peer: QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa
 Node started on port 8000
-Listening on /ip4/127.0.0.1/tcp/8000
+Listening on /ip4/192.0.2.1/tcp/8000
 Kademlia bootstrap initiated successfully
-Listening on /ip4/192.168.2.110/tcp/8000
 mDNS discovered peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
 Connected to peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
 ```
@@ -102,22 +102,40 @@ git clone <repository-url>
 cd cipherstream  
 cargo build --release
 
-# Start a node (connects to global DHT + local mDNS)
+# Start a node with mDNS and the public DHT
 cargo run -- start --port 8000
-
-# Prints a log like the example above
 ```
+
+Leave the node running and use another terminal to query it.
+
+```bash
+cargo run -- status       # Show this node's peer ID and listening addresses
+cargo run -- peers        # List local peers and connected CipherStream peers
+cargo run -- peers --all  # Include other connections, such as public DHT peers
+```
+
+To connect, run `cargo run -- connect <peer>`. Replace `<peer>` with the
+other node's peer ID or a reachable address from its `status` output.
+
+Every command accepts `--data-dir` (default `~/.cipherstream`). Use the
+same directory for `start` and the commands that talk to that node.
 
 ### Start Multiple Nodes for Testing
 
+Each running node locks its own data directory. Use `--port 0` to pick a
+free port and `--local-only` to disable the public DHT. Nodes can still
+discover each other via mDNS and connect directly by address.
+
 ```bash
 # Terminal 1 - Node A
-cargo run -- start --port 8000
+cargo run -- --data-dir ~/.cipherstream-a start --local-only --port 0
 
-# Terminal 2 - Node B  
-cargo run -- start --port 8001
+# Terminal 2 - Node B
+cargo run -- --data-dir ~/.cipherstream-b start --local-only --port 0
 
-# Watch them automatically discover each other via mDNS!
+# Terminal 3 - Check whether A has found B
+cargo run -- --data-dir ~/.cipherstream-b status
+cargo run -- --data-dir ~/.cipherstream-a peers
 ```
 
 ## Advanced Usage Examples
@@ -135,7 +153,7 @@ async fn main() -> DomainResult<()> {
     let config = Arc::new(AppConfig::default());
     let event_publisher = Arc::new(InMemoryEventPublisher::new());
 
-    // Create libp2p network service with advanced features
+    // This constructor creates a temporary identity.
     let network_service = LibP2pNetworkService::new(config, event_publisher).await?;
 
     // Start listening (automatically enables mDNS + Kademlia bootstrap)
@@ -145,15 +163,13 @@ async fn main() -> DomainResult<()> {
     network_service.subscribe_topic("file-announcements").await?;
     network_service.subscribe_topic("peer-discovery").await?;
 
-    // Publish messages to the network
-    network_service.publish_message(
-        "file-announcements", 
-        b"New file available: document.pdf".to_vec()
-    ).await?;
-
+    tokio::signal::ctrl_c().await?;
     Ok(())
 }
 ```
+
+`publish_message` returns an error if no connected peer has subscribed to
+the topic. The node's own subscription does not count.
 
 ### Advanced Peer Discovery
 
@@ -163,14 +179,14 @@ use cipherstream::{DomainResult, LibP2pNetworkService};
 async fn find_peers(network_service: &LibP2pNetworkService) -> DomainResult<()> {
     // Bootstrap custom Kademlia peers
     let custom_bootstrap_peers = vec![
-        "/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ".parse()?,
+        "/ip4/192.0.2.2/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ".parse()?,
         "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN".parse()?,
     ];
     network_service.bootstrap_kademlia(custom_bootstrap_peers).await?;
 
     // Add a peer to the Kademlia routing table
     let peer = "12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ".parse()?;
-    let address = "/ip4/192.168.1.100/tcp/8000".parse()?;
+    let address = "/ip4/192.0.2.1/tcp/8000".parse()?;
     network_service.add_kademlia_address(peer, address).await?;
 
     // Find the peers closest to it
@@ -219,6 +235,8 @@ Run `cargo bench` to measure the codec and hashing on your machine.
 
 ## Development Status
 ## Logging & Diagnostics
+
+`start` writes logs to the console and to `<data-dir>/logs`.
 
 - Control log verbosity with env or CLI:
   - `CIPHERSTREAM_LOG_LEVEL=debug cargo run -- start --port 8000`
@@ -317,7 +335,8 @@ CipherStream leverages **libp2p** - the same networking foundation trusted by:
 
 - Local Networks: Zero-config discovery via mDNS on WiFi/LAN
 - Global Networks: Internet-wide peer routing via Kademlia DHT  
-- Hybrid Discovery: Automatic fallback between local and global discovery
+- For a peer ID, `connect` uses a known mDNS address or, if none is known,
+  queries the DHT when enabled. A failed local dial does not trigger a DHT lookup.
 - Real-time Updates: Dynamic peer join/leave detection
 
 ### **Enterprise Security Standards**
@@ -347,4 +366,4 @@ This project is licensed under the [MIT License](LICENSE).
 
 ---
 
-*Built with ❤️ using Rust, libp2p, and modern async programming practices.*
+*Built with Rust and libp2p.*

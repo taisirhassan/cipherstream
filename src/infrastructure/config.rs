@@ -1,6 +1,6 @@
 use crate::core::traits::{Configuration, DomainResult};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Public IPFS bootstrap nodes, used to join the global Kademlia DHT.
 const DEFAULT_BOOTSTRAP_PEERS: [&str; 4] = [
@@ -13,8 +13,9 @@ const DEFAULT_BOOTSTRAP_PEERS: [&str; 4] = [
 /// Application configuration structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    pub data_directory: String,
-    pub download_directory: String,
+    pub data_directory: PathBuf,
+    pub download_directory: PathBuf,
+    /// 0 picks a free one
     pub default_port: u16,
     pub max_concurrent_transfers: usize,
     pub chunk_size: usize,
@@ -47,12 +48,12 @@ pub struct SecurityConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let data_dir = format!("{}/.cipherstream", home);
+        let home = std::env::home_dir().unwrap_or_else(|| ".".into());
+        let data_dir = home.join(".cipherstream");
 
         Self {
-            data_directory: data_dir.clone(),
-            download_directory: format!("{}/downloads", data_dir),
+            download_directory: data_dir.join("downloads"),
+            data_directory: data_dir,
             default_port: 8000,
             max_concurrent_transfers: 10,
             chunk_size: 1024 * 1024, // 1MB
@@ -107,16 +108,6 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Get the data directory as PathBuf
-    pub fn data_dir_path(&self) -> PathBuf {
-        PathBuf::from(&self.data_directory)
-    }
-
-    /// Get the download directory as PathBuf
-    pub fn download_dir_path(&self) -> PathBuf {
-        PathBuf::from(&self.download_directory)
-    }
-
     /// Ensure all directories exist
     pub fn ensure_directories(&self) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(&self.data_directory)?;
@@ -134,10 +125,6 @@ impl AppConfig {
             return Err("Max concurrent transfers must be greater than 0".into());
         }
 
-        if self.default_port == 0 {
-            return Err("Default port must be greater than 0".into());
-        }
-
         // Validate network config
         if self.network.max_connections == 0 {
             return Err("Max connections must be greater than 0".into());
@@ -148,11 +135,11 @@ impl AppConfig {
 }
 
 impl Configuration for AppConfig {
-    fn get_data_directory(&self) -> &str {
+    fn get_data_directory(&self) -> &Path {
         &self.data_directory
     }
 
-    fn get_download_directory(&self) -> &str {
+    fn get_download_directory(&self) -> &Path {
         &self.download_directory
     }
 

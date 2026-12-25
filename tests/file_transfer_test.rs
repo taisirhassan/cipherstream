@@ -25,8 +25,8 @@ async fn test_file_transfer_setup() -> cipherstream::DomainResult<()> {
     let data_dir = temp_dir_sender.path().join("data");
     let config = cipherstream::AppConfig {
         default_port: _receiver_port,
-        data_directory: data_dir.display().to_string(),
-        download_directory: data_dir.join("downloads").display().to_string(),
+        download_directory: data_dir.join("downloads"),
+        data_directory: data_dir,
         ..Default::default()
     };
 
