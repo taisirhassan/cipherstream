@@ -1,8 +1,13 @@
 use crate::core::{domain::*, traits::*};
 use async_trait::async_trait;
+use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tokio::task::spawn_blocking;
+use tracing::warn;
 
 /// In-memory repository for files (could be replaced with database implementation)
 pub struct InMemoryFileRepository {
@@ -210,83 +215,152 @@ impl PeerRepository for InMemoryPeerRepository {
     }
 }
 
+/// The full set of repositories, all sharing one storage backend
+pub struct Repositories {
+    pub files: Arc<dyn FileRepository>,
+    pub transfers: Arc<dyn TransferRepository>,
+    pub peers: Arc<dyn PeerRepository>,
+}
+
 /// Builder for creating repository instances
 pub struct RepositoryBuilder;
 
 impl RepositoryBuilder {
-    pub fn build_file_repository() -> Arc<dyn FileRepository> {
-        match std::env::var("CIPHERSTREAM_REPO_BACKEND").ok().as_deref() {
-            Some("sled") => {
-                if let Ok(repo) = SledFileRepository::new() {
-                    Arc::new(repo)
-                } else {
-                    Arc::new(InMemoryFileRepository::new())
-                }
+    /// Build the backend named by `CIPHERSTREAM_REPO_BACKEND` (`memory` or `sled`).
+    ///
+    /// Fails if the backend cannot be opened: falling back to memory would
+    /// silently lose data the user asked to persist.
+    pub fn build() -> DomainResult<Repositories> {
+        match std::env::var("CIPHERSTREAM_REPO_BACKEND").as_deref() {
+            Err(_) | Ok("" | "memory") => Ok(Self::in_memory()),
+            Ok("sled") => {
+                let path = std::env::var("CIPHERSTREAM_DB_PATH")
+                    .unwrap_or_else(|_| ".cipherstream_db".to_string());
+                Self::sled(path)
             }
-            _ => Arc::new(InMemoryFileRepository::new()),
+            Ok(other) => Err(format!("Unknown CIPHERSTREAM_REPO_BACKEND: {other}").into()),
         }
     }
 
-    pub fn build_transfer_repository() -> Arc<dyn TransferRepository> {
-        match std::env::var("CIPHERSTREAM_REPO_BACKEND").ok().as_deref() {
-            Some("sled") => {
-                if let Ok(repo) = SledTransferRepository::new() {
-                    Arc::new(repo)
-                } else {
-                    Arc::new(InMemoryTransferRepository::new())
-                }
-            }
-            _ => Arc::new(InMemoryTransferRepository::new()),
+    /// Non-durable repositories
+    pub fn in_memory() -> Repositories {
+        Repositories {
+            files: Arc::new(InMemoryFileRepository::new()),
+            transfers: Arc::new(InMemoryTransferRepository::new()),
+            peers: Arc::new(InMemoryPeerRepository::new()),
         }
     }
 
-    pub fn build_peer_repository() -> Arc<dyn PeerRepository> {
-        match std::env::var("CIPHERSTREAM_REPO_BACKEND").ok().as_deref() {
-            Some("sled") => {
-                if let Ok(repo) = SledPeerRepository::new() {
-                    Arc::new(repo)
-                } else {
-                    Arc::new(InMemoryPeerRepository::new())
-                }
-            }
-            _ => Arc::new(InMemoryPeerRepository::new()),
-        }
-    }
-}
-
-// Durable repositories backed by sled
-pub struct SledStores {
-    _db: sled::Db,
-    files: sled::Tree,
-    transfers: sled::Tree,
-    peers: sled::Tree,
-}
-
-impl SledStores {
-    fn open() -> Result<Self, Box<dyn std::error::Error>> {
-        let path = std::env::var("CIPHERSTREAM_DB_PATH")
-            .unwrap_or_else(|_| ".cipherstream_db".to_string());
-        let db = sled::open(path)?;
-        let files = db.open_tree("files")?;
-        let transfers = db.open_tree("transfers")?;
-        let peers = db.open_tree("peers")?;
-        Ok(Self {
-            _db: db,
-            files,
-            transfers,
-            peers,
+    /// Durable repositories stored in the sled database at `path`.
+    ///
+    /// sled locks its directory, so the database is opened once and shared.
+    pub fn sled(path: impl AsRef<Path>) -> DomainResult<Repositories> {
+        let path = path.as_ref();
+        let db = sled::open(path)
+            .map_err(|e| format!("Failed to open database {}: {e}", path.display()))?;
+        Ok(Repositories {
+            files: Arc::new(SledFileRepository::new(&db)?),
+            transfers: Arc::new(SledTransferRepository::new(&db)?),
+            peers: Arc::new(SledPeerRepository::new(&db)?),
         })
     }
 }
 
+/// A sled tree of JSON-encoded entities, accessed off the async runtime
+struct JsonTree<T> {
+    tree: sled::Tree,
+    entity: PhantomData<fn() -> T>,
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> JsonTree<T> {
+    fn open(db: &sled::Db, name: &str) -> DomainResult<Self> {
+        Ok(Self {
+            tree: db.open_tree(name)?,
+            entity: PhantomData,
+        })
+    }
+
+    async fn insert(&self, key: &str, value: &T) -> DomainResult<()> {
+        let (tree, key, value) = (
+            self.tree.clone(),
+            key.to_owned(),
+            serde_json::to_vec(value)?,
+        );
+        spawn_blocking(move || tree.insert(key, value)).await??;
+        Ok(())
+    }
+
+    async fn get(&self, key: &str) -> DomainResult<Option<T>> {
+        let (tree, key) = (self.tree.clone(), key.to_owned());
+        let value = spawn_blocking(move || tree.get(key)).await??;
+        Ok(value.map(|v| serde_json::from_slice(&v)).transpose()?)
+    }
+
+    async fn remove(&self, key: &str) -> DomainResult<()> {
+        let (tree, key) = (self.tree.clone(), key.to_owned());
+        spawn_blocking(move || tree.remove(key)).await??;
+        Ok(())
+    }
+
+    /// Collect the entities matching `predicate`. Undecodable records are
+    /// logged and skipped so that one bad entry cannot hide all the others.
+    async fn select(
+        &self,
+        predicate: impl Fn(&T) -> bool + Send + 'static,
+    ) -> DomainResult<Vec<T>> {
+        let tree = self.tree.clone();
+        spawn_blocking(move || {
+            let mut matches = Vec::new();
+            for entry in tree.iter() {
+                let (key, value) = entry?;
+                match serde_json::from_slice(&value) {
+                    Ok(entity) if predicate(&entity) => matches.push(entity),
+                    Ok(_) => {}
+                    Err(e) => warn!(
+                        "Skipping corrupt record {}: {e}",
+                        String::from_utf8_lossy(&key)
+                    ),
+                }
+            }
+            Ok(matches)
+        })
+        .await?
+    }
+
+    /// Atomically modify an entity; does nothing if the key is absent.
+    /// `change` may run more than once if another writer races with it.
+    async fn update(
+        &self,
+        key: &str,
+        change: impl Fn(&mut T) + Send + 'static,
+    ) -> DomainResult<()> {
+        let (tree, key) = (self.tree.clone(), key.to_owned());
+        spawn_blocking(move || {
+            let mut current = tree.get(&key)?;
+            while let Some(old) = current {
+                let mut entity: T = serde_json::from_slice(&old)?;
+                change(&mut entity);
+                let new = serde_json::to_vec(&entity)?;
+                match tree.compare_and_swap(&key, Some(&old), Some(new))? {
+                    Ok(()) => break,
+                    Err(conflict) => current = conflict.current,
+                }
+            }
+            Ok(())
+        })
+        .await?
+    }
+}
+
+/// Durable repository for files
 pub struct SledFileRepository {
-    store: SledStores,
+    files: JsonTree<File>,
 }
 
 impl SledFileRepository {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(db: &sled::Db) -> DomainResult<Self> {
         Ok(Self {
-            store: SledStores::open()?,
+            files: JsonTree::open(db, "files")?,
         })
     }
 }
@@ -294,66 +368,36 @@ impl SledFileRepository {
 #[async_trait]
 impl FileRepository for SledFileRepository {
     async fn save_file(&self, file: &File) -> DomainResult<()> {
-        let key = file.id.as_str().as_bytes().to_vec();
-        let value = serde_json::to_vec(file)?;
-        let files = self.store.files.clone();
-        tokio::task::spawn_blocking(move || files.insert(key, value)).await??;
-        Ok(())
+        self.files.insert(file.id.as_str(), file).await
     }
 
     async fn find_file_by_id(&self, id: &FileId) -> DomainResult<Option<File>> {
-        let key = id.as_str().as_bytes().to_vec();
-        let files = self.store.files.clone();
-        let res = tokio::task::spawn_blocking(move || files.get(key)).await??;
-        Ok(res.and_then(|ivec| serde_json::from_slice(&ivec).ok()))
+        self.files.get(id.as_str()).await
     }
 
     async fn find_files_by_name(&self, name: &str) -> DomainResult<Vec<File>> {
-        let name = name.to_string();
-        let files = self.store.files.clone();
-        let entries: Vec<File> = tokio::task::spawn_blocking(move || {
-            files
-                .iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<File>(&v).ok())
-                .filter(|f| f.name.contains(&name))
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        let name = name.to_owned();
+        self.files.select(move |f| f.name.contains(&name)).await
     }
 
     async fn list_all_files(&self) -> DomainResult<Vec<File>> {
-        let files = self.store.files.clone();
-        let entries: Vec<File> = tokio::task::spawn_blocking(move || {
-            files
-                .iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<File>(&v).ok())
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        self.files.select(|_| true).await
     }
 
     async fn delete_file(&self, id: &FileId) -> DomainResult<()> {
-        let key = id.as_str().as_bytes().to_vec();
-        let files = self.store.files.clone();
-        tokio::task::spawn_blocking(move || files.remove(key)).await??;
-        Ok(())
+        self.files.remove(id.as_str()).await
     }
 }
 
+/// Durable repository for transfers
 pub struct SledTransferRepository {
-    store: SledStores,
+    transfers: JsonTree<Transfer>,
 }
 
 impl SledTransferRepository {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(db: &sled::Db) -> DomainResult<Self> {
         Ok(Self {
-            store: SledStores::open()?,
+            transfers: JsonTree::open(db, "transfers")?,
         })
     }
 }
@@ -361,67 +405,32 @@ impl SledTransferRepository {
 #[async_trait]
 impl TransferRepository for SledTransferRepository {
     async fn save_transfer(&self, transfer: &Transfer) -> DomainResult<()> {
-        let key = transfer.id.as_str().as_bytes().to_vec();
-        let value = serde_json::to_vec(transfer)?;
-        let t = self.store.transfers.clone();
-        tokio::task::spawn_blocking(move || t.insert(key, value)).await??;
-        Ok(())
+        self.transfers.insert(transfer.id.as_str(), transfer).await
     }
 
     async fn find_transfer_by_id(&self, id: &TransferId) -> DomainResult<Option<Transfer>> {
-        let key = id.as_str().as_bytes().to_vec();
-        let t = self.store.transfers.clone();
-        let res = tokio::task::spawn_blocking(move || t.get(key)).await??;
-        Ok(res.and_then(|ivec| serde_json::from_slice(&ivec).ok()))
+        self.transfers.get(id.as_str()).await
     }
 
     async fn find_transfers_by_sender(&self, sender: &PeerId) -> DomainResult<Vec<Transfer>> {
-        let sender_id = sender.as_str().to_string();
-        let t = self.store.transfers.clone();
-        let entries: Vec<Transfer> = tokio::task::spawn_blocking(move || {
-            t.iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<Transfer>(&v).ok())
-                .filter(|tr| tr.sender.as_str() == sender_id)
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        let sender = sender.clone();
+        self.transfers.select(move |t| t.sender == sender).await
     }
 
     async fn find_transfers_by_receiver(&self, receiver: &PeerId) -> DomainResult<Vec<Transfer>> {
-        let receiver_id = receiver.as_str().to_string();
-        let t = self.store.transfers.clone();
-        let entries: Vec<Transfer> = tokio::task::spawn_blocking(move || {
-            t.iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<Transfer>(&v).ok())
-                .filter(|tr| tr.receiver.as_str() == receiver_id)
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        let receiver = receiver.clone();
+        self.transfers.select(move |t| t.receiver == receiver).await
     }
 
     async fn list_active_transfers(&self) -> DomainResult<Vec<Transfer>> {
-        let t = self.store.transfers.clone();
-        let entries: Vec<Transfer> = tokio::task::spawn_blocking(move || {
-            t.iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<Transfer>(&v).ok())
-                .filter(|tr| {
-                    matches!(
-                        tr.status,
-                        TransferStatus::InProgress | TransferStatus::Pending
-                    )
-                })
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        self.transfers
+            .select(|t| {
+                matches!(
+                    t.status,
+                    TransferStatus::InProgress | TransferStatus::Pending
+                )
+            })
+            .await
     }
 
     async fn update_transfer_status(
@@ -429,11 +438,9 @@ impl TransferRepository for SledTransferRepository {
         id: &TransferId,
         status: TransferStatus,
     ) -> DomainResult<()> {
-        if let Some(mut tr) = self.find_transfer_by_id(id).await? {
-            tr.status = status;
-            self.save_transfer(&tr).await?
-        }
-        Ok(())
+        self.transfers
+            .update(id.as_str(), move |t| t.status = status.clone())
+            .await
     }
 
     async fn update_transfer_progress(
@@ -441,22 +448,21 @@ impl TransferRepository for SledTransferRepository {
         id: &TransferId,
         progress: TransferProgress,
     ) -> DomainResult<()> {
-        if let Some(mut tr) = self.find_transfer_by_id(id).await? {
-            tr.progress = progress;
-            self.save_transfer(&tr).await?
-        }
-        Ok(())
+        self.transfers
+            .update(id.as_str(), move |t| t.progress = progress.clone())
+            .await
     }
 }
 
+/// Durable repository for peers
 pub struct SledPeerRepository {
-    store: SledStores,
+    peers: JsonTree<Peer>,
 }
 
 impl SledPeerRepository {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(db: &sled::Db) -> DomainResult<Self> {
         Ok(Self {
-            store: SledStores::open()?,
+            peers: JsonTree::open(db, "peers")?,
         })
     }
 }
@@ -464,45 +470,19 @@ impl SledPeerRepository {
 #[async_trait]
 impl PeerRepository for SledPeerRepository {
     async fn save_peer(&self, peer: &Peer) -> DomainResult<()> {
-        let key = peer.id.as_str().as_bytes().to_vec();
-        let value = serde_json::to_vec(peer)?;
-        let p = self.store.peers.clone();
-        tokio::task::spawn_blocking(move || p.insert(key, value)).await??;
-        Ok(())
+        self.peers.insert(peer.id.as_str(), peer).await
     }
 
     async fn find_peer_by_id(&self, id: &PeerId) -> DomainResult<Option<Peer>> {
-        let key = id.as_str().as_bytes().to_vec();
-        let p = self.store.peers.clone();
-        let res = tokio::task::spawn_blocking(move || p.get(key)).await??;
-        Ok(res.and_then(|ivec| serde_json::from_slice(&ivec).ok()))
+        self.peers.get(id.as_str()).await
     }
 
     async fn list_connected_peers(&self) -> DomainResult<Vec<Peer>> {
-        let p = self.store.peers.clone();
-        let entries: Vec<Peer> = tokio::task::spawn_blocking(move || {
-            p.iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<Peer>(&v).ok())
-                .filter(|peer| peer.is_connected)
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        self.peers.select(|p| p.is_connected).await
     }
 
     async fn list_all_peers(&self) -> DomainResult<Vec<Peer>> {
-        let p = self.store.peers.clone();
-        let entries: Vec<Peer> = tokio::task::spawn_blocking(move || {
-            p.iter()
-                .values()
-                .filter_map(|res| res.ok())
-                .filter_map(|v| serde_json::from_slice::<Peer>(&v).ok())
-                .collect()
-        })
-        .await?;
-        Ok(entries)
+        self.peers.select(|_| true).await
     }
 
     async fn update_peer_connection_status(
@@ -510,10 +490,8 @@ impl PeerRepository for SledPeerRepository {
         id: &PeerId,
         connected: bool,
     ) -> DomainResult<()> {
-        if let Some(mut peer) = self.find_peer_by_id(id).await? {
-            peer.is_connected = connected;
-            self.save_peer(&peer).await?
-        }
-        Ok(())
+        self.peers
+            .update(id.as_str(), move |p| p.is_connected = connected)
+            .await
     }
 }

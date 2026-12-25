@@ -1,6 +1,14 @@
-use crate::core::traits::Configuration;
+use crate::core::traits::{Configuration, DomainResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// Public IPFS bootstrap nodes, used to join the global Kademlia DHT.
+const DEFAULT_BOOTSTRAP_PEERS: [&str; 4] = [
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
+    "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zp7y9BDkkFBhYZyEjhY5bGHxpmmk9N",
+    "/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ",
+];
 
 /// Application configuration structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,9 +26,13 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
     pub listen_addresses: Vec<String>,
+    /// Kademlia entry points. Leaving this empty turns the DHT off, so that
+    /// peers are only found on the local network.
     pub bootstrap_peers: Vec<String>,
     pub connection_timeout_seconds: u64,
     pub keep_alive_interval_seconds: u64,
+    /// Peers found on the local network count towards this limit, but are never
+    /// refused because of it.
     pub max_connections: usize,
 }
 
@@ -49,7 +61,7 @@ impl Default for AppConfig {
                     "/ip4/0.0.0.0/tcp/0".to_string(),
                     "/ip6/::/tcp/0".to_string(),
                 ],
-                bootstrap_peers: vec![],
+                bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS.map(String::from).to_vec(),
                 connection_timeout_seconds: 30,
                 keep_alive_interval_seconds: 60,
                 max_connections: 100,
@@ -73,15 +85,19 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Load configuration from file or create default
+    /// Load configuration from file, falling back to the default (with a
+    /// warning) when the file cannot be read or parsed.
     pub fn load_or_default(config_path: Option<&str>) -> Self {
-        if let Some(config) = config_path
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|content| serde_json::from_str(&content).ok())
-        {
-            return config;
-        }
-        Self::default()
+        let Some(path) = config_path else {
+            return Self::default();
+        };
+        let loaded = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|content| serde_json::from_str(&content).map_err(|e| e.to_string()));
+        loaded.unwrap_or_else(|e| {
+            tracing::warn!("Using default configuration, could not load {path}: {e}");
+            Self::default()
+        })
     }
 
     /// Save configuration to file
@@ -109,7 +125,7 @@ impl AppConfig {
     }
 
     /// Validate configuration
-    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn validate(&self) -> DomainResult<()> {
         if self.chunk_size == 0 {
             return Err("Chunk size must be greater than 0".into());
         }

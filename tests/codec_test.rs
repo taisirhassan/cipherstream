@@ -1,7 +1,6 @@
-use async_std::task;
 use cipherstream::file_transfer::request_handler::{FileTransferCodec, FileTransferProtocol};
 use cipherstream::file_transfer::types::{ProtocolRequest, ProtocolResponse};
-use futures::io::Cursor;
+use futures::{executor::block_on, io::Cursor};
 use libp2p::request_response::Codec;
 
 #[test]
@@ -29,7 +28,7 @@ fn test_codec_read_write_request() {
     let mut cursor = Cursor::new(&mut buffer);
 
     // Write the request to the buffer
-    let write_result = task::block_on(async {
+    let write_result = block_on(async {
         codec
             .write_request(&protocol, &mut cursor, request.clone())
             .await
@@ -41,8 +40,7 @@ fn test_codec_read_write_request() {
     let mut read_cursor = Cursor::new(&buffer);
 
     // Read the request from the buffer
-    let read_result =
-        task::block_on(async { codec.read_request(&protocol, &mut read_cursor).await });
+    let read_result = block_on(async { codec.read_request(&protocol, &mut read_cursor).await });
 
     assert!(read_result.is_ok());
     let decoded_request = read_result.unwrap();
@@ -86,7 +84,7 @@ fn test_codec_read_write_response() {
     let mut cursor = Cursor::new(&mut buffer);
 
     // Write the response to the buffer
-    let write_result = task::block_on(async {
+    let write_result = block_on(async {
         codec
             .write_response(&protocol, &mut cursor, response.clone())
             .await
@@ -98,8 +96,7 @@ fn test_codec_read_write_response() {
     let mut read_cursor = Cursor::new(&buffer);
 
     // Read the response from the buffer
-    let read_result =
-        task::block_on(async { codec.read_response(&protocol, &mut read_cursor).await });
+    let read_result = block_on(async { codec.read_response(&protocol, &mut read_cursor).await });
 
     assert!(read_result.is_ok());
     let decoded_response = read_result.unwrap();
@@ -146,7 +143,7 @@ fn test_codec_file_chunk_roundtrip() {
     let mut cursor = Cursor::new(&mut buffer);
 
     // Write the request to the buffer
-    let write_result = task::block_on(async {
+    let write_result = block_on(async {
         codec
             .write_request(&protocol, &mut cursor, request.clone())
             .await
@@ -158,8 +155,7 @@ fn test_codec_file_chunk_roundtrip() {
     let mut read_cursor = Cursor::new(&buffer);
 
     // Read the request from the buffer
-    let read_result =
-        task::block_on(async { codec.read_request(&protocol, &mut read_cursor).await });
+    let read_result = block_on(async { codec.read_request(&protocol, &mut read_cursor).await });
 
     assert!(read_result.is_ok());
     let decoded_request = read_result.unwrap();
@@ -206,7 +202,7 @@ fn test_codec_large_data_handling() {
 
     // Write the request to the buffer
     let write_result =
-        task::block_on(async { codec.write_request(&protocol, &mut cursor, request).await });
+        block_on(async { codec.write_request(&protocol, &mut cursor, request).await });
 
     assert!(write_result.is_ok());
 
@@ -214,8 +210,7 @@ fn test_codec_large_data_handling() {
     let mut read_cursor = Cursor::new(&buffer);
 
     // Read the request from the buffer
-    let read_result =
-        task::block_on(async { codec.read_request(&protocol, &mut read_cursor).await });
+    let read_result = block_on(async { codec.read_request(&protocol, &mut read_cursor).await });
 
     assert!(read_result.is_ok());
     let decoded_request = read_result.unwrap();

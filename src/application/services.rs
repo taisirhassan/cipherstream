@@ -1,16 +1,10 @@
-use crate::core::traits::*;
-use crate::infrastructure::{UtilityService, config::AppConfig, repositories::*};
+use crate::core::{crypto, traits::*};
+use crate::infrastructure::{config::AppConfig, repositories::*};
 use std::sync::Arc;
 
 /// Application service that provides dependency injection and orchestrates the system
 pub struct ApplicationService {
     pub config: Arc<AppConfig>,
-    // pub use_cases: Arc<super::UseCases>,
-
-    // Domain services
-    // pub transfer_service: Arc<TransferDomainService>,
-    // pub peer_service: Arc<PeerDomainService>,
-    // pub file_service: Arc<FileDomainService>,
 
     // Repositories
     pub file_repository: Arc<dyn FileRepository>,
@@ -19,24 +13,25 @@ pub struct ApplicationService {
 }
 
 impl ApplicationService {
-    /// Create a new application service with all dependencies wired up
-    pub async fn new(config: AppConfig) -> Result<Self, Box<dyn std::error::Error>> {
+    /// Create a new application service, storing data in the backend selected by
+    /// the environment
+    pub async fn new(config: AppConfig) -> DomainResult<Self> {
+        // Validate first, so that a bad configuration does not create a database
+        config.validate()?;
+        Self::with_repositories(config, RepositoryBuilder::build()?)
+    }
+
+    /// Create a new application service that uses the given repositories
+    pub fn with_repositories(config: AppConfig, repositories: Repositories) -> DomainResult<Self> {
         // Validate and prepare configuration
         config.validate()?;
         config.ensure_directories()?;
 
-        let config = Arc::new(config);
-
-        // Create repositories
-        let file_repository = RepositoryBuilder::build_file_repository();
-        let transfer_repository = RepositoryBuilder::build_transfer_repository();
-        let peer_repository = RepositoryBuilder::build_peer_repository();
-
         Ok(Self {
-            config,
-            file_repository,
-            transfer_repository,
-            peer_repository,
+            config: Arc::new(config),
+            file_repository: repositories.files,
+            transfer_repository: repositories.transfers,
+            peer_repository: repositories.peers,
         })
     }
 
@@ -75,9 +70,7 @@ impl FileService for FileSystemService {
     }
 
     async fn calculate_file_hash(&self, path: &str) -> DomainResult<String> {
-        UtilityService::sha256_file(path)
-            .await
-            .map_err(|e| e.into())
+        Ok(crypto::compute_file_hash(path).await?)
     }
 
     async fn get_file_metadata(&self, path: &str) -> DomainResult<(String, u64)> {

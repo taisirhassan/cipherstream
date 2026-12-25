@@ -1,8 +1,7 @@
-use bincode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
 /// Protocol request types for file transfer operations
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProtocolRequest {
     /// Initial handshake request to start a file transfer
     HandshakeRequest {
@@ -15,6 +14,7 @@ pub enum ProtocolRequest {
         transfer_id: String,
         chunk_index: u64,
         total_chunks: u64,
+        #[serde(with = "serde_bytes")]
         data: Vec<u8>,
         is_last: bool,
     },
@@ -22,8 +22,19 @@ pub enum ProtocolRequest {
     CancelTransfer { transfer_id: String },
 }
 
+impl ProtocolRequest {
+    /// The transfer this request belongs to
+    pub fn transfer_id(&self) -> &str {
+        match self {
+            Self::HandshakeRequest { transfer_id, .. }
+            | Self::FileChunk { transfer_id, .. }
+            | Self::CancelTransfer { transfer_id } => transfer_id,
+        }
+    }
+}
+
 /// Protocol response types for file transfer operations
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProtocolResponse {
     /// Response to handshake request
     HandshakeResponse {
@@ -47,7 +58,7 @@ pub enum ProtocolResponse {
 }
 
 /// File metadata used in protocol messages
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileMetadata {
     pub filename: String,
     pub size: u64,

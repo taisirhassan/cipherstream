@@ -1,1 +1,7 @@
 /target
+
+# Created by running nodes and tests
+/logs
+/downloads
+/.cipherstream
+/.cipherstream_db

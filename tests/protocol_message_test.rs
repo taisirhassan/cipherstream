@@ -1,4 +1,3 @@
-use bincode::config;
 use cipherstream::file_transfer::types::{ProtocolRequest, ProtocolResponse};
 
 #[test]
@@ -11,11 +10,10 @@ fn test_protocol_request_serialization() {
     };
 
     // Serialize
-    let bytes = bincode::encode_to_vec(req.clone(), config::standard()).unwrap();
+    let bytes = postcard::to_stdvec(&req).unwrap();
 
     // Deserialize
-    let (decoded_req, _): (ProtocolRequest, _) =
-        bincode::decode_from_slice(&bytes, config::standard()).unwrap();
+    let decoded_req: ProtocolRequest = postcard::from_bytes(&bytes).unwrap();
 
     // Compare
     match decoded_req {
@@ -41,11 +39,10 @@ fn test_protocol_request_serialization() {
     };
 
     // Serialize
-    let bytes = bincode::encode_to_vec(req, config::standard()).unwrap();
+    let bytes = postcard::to_stdvec(&req).unwrap();
 
     // Deserialize
-    let (decoded_req, _): (ProtocolRequest, _) =
-        bincode::decode_from_slice(&bytes, config::standard()).unwrap();
+    let decoded_req: ProtocolRequest = postcard::from_bytes(&bytes).unwrap();
 
     // Compare
     match decoded_req {
@@ -70,9 +67,8 @@ fn test_protocol_request_serialization() {
         transfer_id: "test-id-3".to_string(),
     };
 
-    let encoded: Vec<u8> = bincode::encode_to_vec(&cancel, config::standard()).unwrap();
-    let (decoded, _): (ProtocolRequest, usize) =
-        bincode::decode_from_slice(&encoded, config::standard()).unwrap();
+    let encoded: Vec<u8> = postcard::to_stdvec(&cancel).unwrap();
+    let decoded: ProtocolRequest = postcard::from_bytes(&encoded).unwrap();
 
     match decoded {
         ProtocolRequest::CancelTransfer { transfer_id } => {
@@ -91,10 +87,8 @@ fn test_protocol_response_serialization() {
         transfer_id: Some("test-id-1".to_string()),
     };
 
-    let config = config::standard();
-    let encoded: Vec<u8> = bincode::encode_to_vec(&response_accepted, config).unwrap();
-    let (decoded, _): (ProtocolResponse, usize) =
-        bincode::decode_from_slice(&encoded, config).unwrap();
+    let encoded: Vec<u8> = postcard::to_stdvec(&response_accepted).unwrap();
+    let decoded: ProtocolResponse = postcard::from_bytes(&encoded).unwrap();
 
     match decoded {
         ProtocolResponse::HandshakeResponse {
@@ -116,9 +110,8 @@ fn test_protocol_response_serialization() {
         transfer_id: None,
     };
 
-    let encoded: Vec<u8> = bincode::encode_to_vec(&response_rejected, config).unwrap();
-    let (decoded, _): (ProtocolResponse, usize) =
-        bincode::decode_from_slice(&encoded, config).unwrap();
+    let encoded: Vec<u8> = postcard::to_stdvec(&response_rejected).unwrap();
+    let decoded: ProtocolResponse = postcard::from_bytes(&encoded).unwrap();
 
     match decoded {
         ProtocolResponse::HandshakeResponse {
@@ -141,9 +134,8 @@ fn test_protocol_response_serialization() {
         error: None,
     };
 
-    let encoded: Vec<u8> = bincode::encode_to_vec(&chunk_response, config).unwrap();
-    let (decoded, _): (ProtocolResponse, usize) =
-        bincode::decode_from_slice(&encoded, config).unwrap();
+    let encoded: Vec<u8> = postcard::to_stdvec(&chunk_response).unwrap();
+    let decoded: ProtocolResponse = postcard::from_bytes(&encoded).unwrap();
 
     match decoded {
         ProtocolResponse::ChunkResponse {
@@ -167,9 +159,8 @@ fn test_protocol_response_serialization() {
         error: None,
     };
 
-    let encoded: Vec<u8> = bincode::encode_to_vec(&complete, config).unwrap();
-    let (decoded, _): (ProtocolResponse, usize) =
-        bincode::decode_from_slice(&encoded, config).unwrap();
+    let encoded: Vec<u8> = postcard::to_stdvec(&complete).unwrap();
+    let decoded: ProtocolResponse = postcard::from_bytes(&encoded).unwrap();
 
     match decoded {
         ProtocolResponse::TransferComplete {
@@ -191,9 +182,8 @@ fn test_protocol_response_serialization() {
         error: Some("Connection lost".to_string()),
     };
 
-    let encoded: Vec<u8> = bincode::encode_to_vec(&failed, config).unwrap();
-    let (decoded, _): (ProtocolResponse, usize) =
-        bincode::decode_from_slice(&encoded, config).unwrap();
+    let encoded: Vec<u8> = postcard::to_stdvec(&failed).unwrap();
+    let decoded: ProtocolResponse = postcard::from_bytes(&encoded).unwrap();
 
     match decoded {
         ProtocolResponse::TransferComplete {

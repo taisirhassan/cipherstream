@@ -1,16 +1,9 @@
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-// This test verifies we can create nodes and attempt file transfers
-// Note: This test is primarily for debugging connection issues
+// This test verifies we can create the components a file transfer needs
 #[tokio::test]
-#[ignore] // Marking as ignored by default as it requires actual network I/O
-async fn test_file_transfer_setup() -> anyhow::Result<()> {
-    // Clean up any previous processes
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", "cipherstream"])
-        .output();
-
+async fn test_file_transfer_setup() -> cipherstream::DomainResult<()> {
     println!("Starting file transfer test (simplified)");
 
     // Use high ports to avoid conflicts
@@ -28,44 +21,29 @@ async fn test_file_transfer_setup() -> anyhow::Result<()> {
 
     println!("Created test file at: {}", test_file_path.display());
 
-    // Generate peer ID for the receiver using new architecture
-    let (receiver_id, _) = cipherstream::infrastructure::NetworkServiceImpl::generate_peer_id();
-    println!("Receiver peer ID: {}", receiver_id.as_str());
-
-    // TODO: Update this test to use the new modular architecture
-    // For now, we'll just verify that we can create the necessary components
-
     // Create application config
+    let data_dir = temp_dir_sender.path().join("data");
     let config = cipherstream::AppConfig {
         default_port: _receiver_port,
+        data_directory: data_dir.display().to_string(),
+        download_directory: data_dir.join("downloads").display().to_string(),
         ..Default::default()
     };
 
-    // Initialize application service
-    let _app_service = cipherstream::ApplicationService::new(config)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create ApplicationService: {}", e))?;
-
-    // Initialize network service
-    let _network_service = cipherstream::infrastructure::NetworkServiceImpl::new();
+    // Initialize application service. In memory, whatever the environment says:
+    // it could name a database that is really in use.
+    let repositories = cipherstream::RepositoryBuilder::in_memory();
+    let _app_service = cipherstream::ApplicationService::with_repositories(config, repositories)?;
 
     println!("Successfully initialized new modular architecture components");
 
     // Test crypto functionality
-    let key = cipherstream::crypto::generate_key()
-        .map_err(|e| anyhow::anyhow!("Failed to generate key: {}", e))?;
-    let encrypted = cipherstream::crypto::encrypt(test_file_content.as_bytes(), &key)
-        .map_err(|e| anyhow::anyhow!("Failed to encrypt: {}", e))?;
-    let decrypted = cipherstream::crypto::decrypt(&encrypted, &key)
-        .map_err(|e| anyhow::anyhow!("Failed to decrypt: {}", e))?;
+    let key = cipherstream::crypto::generate_key()?;
+    let encrypted = cipherstream::crypto::encrypt(test_file_content.as_bytes(), &key)?;
+    let decrypted = cipherstream::crypto::decrypt(&encrypted, &key)?;
     assert_eq!(decrypted, test_file_content.as_bytes());
 
     println!("Crypto functionality verified");
-
-    // Cleanup
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", "cipherstream"])
-        .output();
 
     // Test passing means we were able to set up the new architecture components
     println!("File transfer test setup completed successfully with new architecture");

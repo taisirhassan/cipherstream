@@ -4,135 +4,71 @@ use crate::core::{
 };
 use async_trait::async_trait;
 use futures::future::join_all;
-use std::sync::Arc;
-use tokio::sync::{RwLock, mpsc};
+use std::collections::VecDeque;
+use std::sync::{Arc, PoisonError, RwLock};
 use tracing::{error, info};
 
-/// In-memory event publisher for testing and development
+/// How many events [`InMemoryEventPublisher`] remembers.
+const EVENT_LOG_CAPACITY: usize = 1024;
+
+/// In-memory event publisher that keeps a log of the most recent events
+#[derive(Default)]
 pub struct InMemoryEventPublisher {
-    handlers: Arc<RwLock<Vec<Arc<dyn EventHandler>>>>,
-    event_log: Arc<RwLock<Vec<DomainEvent>>>,
+    handlers: RwLock<Vec<Arc<dyn EventHandler>>>,
+    event_log: RwLock<VecDeque<DomainEvent>>,
 }
 
 impl InMemoryEventPublisher {
     pub fn new() -> Self {
-        Self {
-            handlers: Arc::new(RwLock::new(Vec::new())),
-            event_log: Arc::new(RwLock::new(Vec::new())),
-        }
+        Self::default()
     }
 
-    /// Get all events that have been published (for testing)
+    /// Get the most recently published events, oldest first
     pub async fn get_events(&self) -> Vec<DomainEvent> {
-        self.event_log.read().await.clone()
+        let log = self.event_log.read();
+        let log = log.unwrap_or_else(PoisonError::into_inner);
+        log.iter().cloned().collect()
     }
 
     /// Clear the event log
     pub async fn clear_events(&self) {
-        self.event_log.write().await.clear();
+        let log = self.event_log.write();
+        log.unwrap_or_else(PoisonError::into_inner).clear();
     }
-}
 
-impl Default for InMemoryEventPublisher {
-    fn default() -> Self {
-        Self::new()
+    fn record(&self, event: DomainEvent) {
+        let log = self.event_log.write();
+        let mut log = log.unwrap_or_else(PoisonError::into_inner);
+        if log.len() == EVENT_LOG_CAPACITY {
+            log.pop_front();
+        }
+        log.push_back(event);
     }
 }
 
 #[async_trait]
 impl EventPublisher for InMemoryEventPublisher {
     async fn publish(&self, event: DomainEvent) -> DomainResult<()> {
-        // Log the event
-        self.event_log.write().await.push(event.clone());
+        self.record(event.clone());
 
-        // Notify all handlers. Clone Arcs first to avoid holding the lock across await.
-        let handlers_snapshot = {
-            let handlers = self.handlers.read().await;
-            handlers.clone()
-        };
-        let futures = handlers_snapshot.into_iter().map(|h| {
-            let ev = event.clone();
-            async move { h.handle_event(ev).await }
-        });
-        let results = join_all(futures).await;
-        for res in results {
-            if let Err(e) = res {
-                error!("Error in event handler: {}", e);
-            }
+        // Copy the list so that the lock is not held while handlers run
+        let handlers = self
+            .handlers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let results = join_all(handlers.iter().map(|h| h.handle_event(event.clone()))).await;
+        for e in results.into_iter().filter_map(Result::err) {
+            error!("Error in event handler: {}", e);
         }
-
         Ok(())
     }
 
     fn subscribe(&self, handler: Box<dyn EventHandler>) -> DomainResult<()> {
-        // Note: This is blocking, but we're in a sync context
-        let handler_arc: Arc<dyn EventHandler> = Arc::from(handler);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                self.handlers.write().await.push(handler_arc);
-            })
-        });
-        Ok(())
-    }
-}
-
-/// Async event publisher using channels for better performance
-pub struct ChannelEventPublisher {
-    event_tx: mpsc::UnboundedSender<DomainEvent>,
-    handlers: Arc<RwLock<Vec<Arc<dyn EventHandler>>>>,
-}
-
-impl ChannelEventPublisher {
-    pub fn new() -> (Self, mpsc::UnboundedReceiver<DomainEvent>) {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-
-        let publisher = Self {
-            event_tx,
-            handlers: Arc::new(RwLock::new(Vec::new())),
-        };
-
-        (publisher, event_rx)
-    }
-
-    /// Start the event processing loop
-    pub async fn start_processing(
-        mut event_rx: mpsc::UnboundedReceiver<DomainEvent>,
-        handlers: Arc<RwLock<Vec<Arc<dyn EventHandler>>>>,
-    ) {
-        while let Some(event) = event_rx.recv().await {
-            let snapshot = {
-                let handlers_guard = handlers.read().await;
-                handlers_guard.clone()
-            };
-            let futures = snapshot.into_iter().map(|h| {
-                let ev = event.clone();
-                async move { h.handle_event(ev).await }
-            });
-            let results = join_all(futures).await;
-            for res in results {
-                if let Err(e) = res {
-                    error!("Error in event handler: {}", e);
-                }
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl EventPublisher for ChannelEventPublisher {
-    async fn publish(&self, event: DomainEvent) -> DomainResult<()> {
-        self.event_tx
-            .send(event)
-            .map_err(|e| format!("Failed to publish event: {}", e).into())
-    }
-
-    fn subscribe(&self, handler: Box<dyn EventHandler>) -> DomainResult<()> {
-        let handler_arc: Arc<dyn EventHandler> = Arc::from(handler);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                self.handlers.write().await.push(handler_arc);
-            })
-        });
+        self.handlers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(handler.into());
         Ok(())
     }
 }
@@ -199,6 +135,7 @@ impl EventHandler for LoggingEventHandler {
 mod tests {
     use super::*;
     use crate::core::domain::PeerId;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn test_in_memory_event_publisher() {
@@ -220,21 +157,41 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_channel_event_publisher() {
-        let (publisher, mut event_rx) = ChannelEventPublisher::new();
+    /// Forwards every event it sees to a channel
+    struct Forward(mpsc::UnboundedSender<DomainEvent>);
 
-        let peer_id = PeerId::new("test-peer-id".to_string());
-        let event = DomainEvent::PeerConnected { peer_id };
-
-        publisher.publish(event.clone()).await.unwrap();
-
-        let received_event = event_rx.recv().await.unwrap();
-        match received_event {
-            DomainEvent::PeerConnected { peer_id } => {
-                assert_eq!(peer_id.as_str(), "test-peer-id");
-            }
-            _ => panic!("Unexpected event type"),
+    #[async_trait]
+    impl EventHandler for Forward {
+        async fn handle_event(&self, event: DomainEvent) -> DomainResult<()> {
+            Ok(self.0.send(event)?)
         }
+    }
+
+    fn connected(id: usize) -> DomainEvent {
+        DomainEvent::PeerConnected {
+            peer_id: PeerId::new(id.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn event_log_keeps_only_the_latest_events() {
+        let publisher = InMemoryEventPublisher::new();
+        for id in 0..EVENT_LOG_CAPACITY + 1 {
+            publisher.publish(connected(id)).await.unwrap();
+        }
+        let events = publisher.get_events().await;
+        assert_eq!(events.len(), EVENT_LOG_CAPACITY);
+        assert!(matches!(&events[0], DomainEvent::PeerConnected { peer_id } if peer_id.id == "1"));
+    }
+
+    // Subscribing used to panic on the current-thread runtime this test runs on
+    #[tokio::test]
+    async fn subscribers_receive_events() {
+        let publisher = InMemoryEventPublisher::new();
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        publisher.subscribe(Box::new(Forward(seen_tx))).unwrap();
+
+        publisher.publish(connected(7)).await.unwrap();
+        assert!(seen.try_recv().is_ok());
     }
 }

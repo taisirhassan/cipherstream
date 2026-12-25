@@ -1,5 +1,4 @@
 use clap::{Parser, Subcommand};
-use std::error::Error;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{error, info};
@@ -11,8 +10,14 @@ use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::Subs
 // Use new modular structure
 use cipherstream::{
     application::ApplicationService,
-    core::{domain::PeerId, traits::NetworkService},
-    infrastructure::{AppConfig, CryptoService, InMemoryEventPublisher, LibP2pNetworkService},
+    core::{
+        crypto,
+        domain::PeerId,
+        traits::{DomainResult, NetworkService},
+    },
+    infrastructure::{
+        AppConfig, InMemoryEventPublisher, LibP2pNetworkService, network::NetworkEvent,
+    },
 };
 
 #[derive(Parser)]
@@ -60,15 +65,15 @@ enum Commands {
         /// Duration in seconds to listen for discovery events
         #[arg(short = 'd', long = "duration", default_value_t = 5)]
         duration_secs: u64,
-        /// Port to bind temporarily (helpful if no node is running)
-        #[arg(short, long, default_value_t = 8000)]
+        /// Port to bind temporarily (0 picks a free one)
+        #[arg(short, long, default_value_t = 0)]
         port: u16,
     },
 }
 
 // Function to initialize tracing and file logging
 // Returns a WorkerGuard that must be kept alive for logs to be written
-fn init_logging(log_file_prefix: &str, quiet: bool) -> Result<WorkerGuard, Box<dyn Error>> {
+fn init_logging(log_file_prefix: &str, quiet: bool) -> DomainResult<WorkerGuard> {
     // Create a directory for logs if it doesn't exist
     std::fs::create_dir_all("logs")?;
 
@@ -130,8 +135,7 @@ fn init_logging(log_file_prefix: &str, quiet: bool) -> Result<WorkerGuard, Box<d
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    // env_logger::init(); // Replaced by tracing setup
+async fn main() -> DomainResult<()> {
     let cli = Cli::parse();
 
     // Determine log file prefix based on command (basic example)
@@ -170,17 +174,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             info!("Local peer id: {}", peer_id);
 
             // Start the network service
-            network_service
-                .start_listening(port)
-                .await
-                .map_err(|e| format!("Failed to start listening: {}", e))?;
+            network_service.start_listening(port).await?;
             info!("Node started on port {}", port);
 
-            // Keep the process running
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                info!("Node is running...");
-            }
+            // Returning, rather than being killed, flushes the log file
+            tokio::signal::ctrl_c().await?;
+            info!("Shutting down");
         }
         Commands::Send { file, peer } => {
             if !file.exists() {
@@ -195,8 +194,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             info!("Target peer: {}", peer_id.as_str());
             info!("File: {:?}", file);
 
-            // Generate hash of file using new crypto service
-            let file_hash = CryptoService::compute_file_hash(&file)
+            let file_hash = crypto::compute_file_hash(&file)
                 .await
                 .map_err(|e| format!("Failed to compute file hash: {}", e))?;
             info!("File hash: {}", file_hash);
@@ -243,10 +241,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     .await
                     .map_err(|e| format!("Failed to create network service: {}", e))?;
 
-            network_service
-                .start_listening(port)
-                .await
-                .map_err(|e| format!("Failed to start listening: {}", e))?;
+            network_service.start_listening(port).await?;
 
             let events = network_service
                 .collect_events_for(Duration::from_secs(duration_secs))
@@ -255,29 +250,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("Discovered {} events:", events.len());
             for ev in events {
                 match ev {
-                    cipherstream::infrastructure::network::NetworkEvent::PeerConnected(pid) => {
+                    NetworkEvent::PeerDiscovered(pid) => {
+                        println!("Peer discovered: {}", pid);
+                    }
+                    NetworkEvent::PeerConnected(pid) => {
                         println!("Peer connected: {}", pid);
                     }
-                    cipherstream::infrastructure::network::NetworkEvent::PeerDisconnected(pid) => {
+                    NetworkEvent::PeerDisconnected(pid) => {
                         println!("Peer disconnected: {}", pid);
                     }
-                    cipherstream::infrastructure::network::NetworkEvent::GossipMessage {
-                        from,
-                        topic,
-                        ..
-                    } => {
+                    NetworkEvent::GossipMessage { from, topic, .. } => {
                         println!("Gossip message from {} on topic {}", from, topic);
                     }
-                    cipherstream::infrastructure::network::NetworkEvent::FileTransferRequest {
-                        from,
-                        ..
-                    } => {
+                    NetworkEvent::FileTransferRequest { from, .. } => {
                         println!("File transfer request from {}", from);
                     }
-                    cipherstream::infrastructure::network::NetworkEvent::FileTransferResponse {
-                        from,
-                        ..
-                    } => {
+                    NetworkEvent::FileTransferResponse { from, .. } => {
                         println!("File transfer response from {}", from);
                     }
                 }

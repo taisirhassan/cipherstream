@@ -1,4 +1,4 @@
-use cipherstream::protocol::FileMetadata;
+use cipherstream::file_transfer::FileMetadata;
 
 #[test]
 fn test_file_metadata_serialization() {
