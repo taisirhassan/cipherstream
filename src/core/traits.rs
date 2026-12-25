@@ -1,6 +1,7 @@
 use super::domain::*;
 use async_trait::async_trait;
 use std::error::Error;
+use std::path::Path;
 
 /// Result type for domain operations
 pub type DomainResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -100,8 +101,8 @@ pub trait EventPublisher: Send + Sync {
 
 /// Configuration trait for accessing application configuration
 pub trait Configuration: Send + Sync {
-    fn get_data_directory(&self) -> &str;
-    fn get_download_directory(&self) -> &str;
+    fn get_data_directory(&self) -> &Path;
+    fn get_download_directory(&self) -> &Path;
     fn get_default_port(&self) -> u16;
     fn get_max_concurrent_transfers(&self) -> usize;
     fn get_chunk_size(&self) -> usize;

@@ -15,6 +15,10 @@ pub mod infrastructure;
 // File transfer protocol layer
 pub mod file_transfer;
 
+// A running node, and how commands talk to it
+pub mod control;
+pub mod node;
+
 // Re-export specific items to avoid ambiguous glob re-exports
 pub use application::{ApplicationService, FileSystemService, UseCases};
 pub use core::crypto;

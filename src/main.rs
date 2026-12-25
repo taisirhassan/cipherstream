@@ -1,23 +1,37 @@
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
 
 // Added for tracing file logging
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_appender::{
+    non_blocking::WorkerGuard,
+    rolling::{RollingFileAppender, Rotation},
+};
+use tracing_subscriber::{
+    EnvFilter, Layer,
+    fmt::{self, writer::BoxMakeWriter},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 // Use new modular structure
 use cipherstream::{
     application::ApplicationService,
+    control,
     core::{
         crypto,
         domain::PeerId,
         traits::{DomainResult, NetworkService},
     },
     infrastructure::{
-        AppConfig, InMemoryEventPublisher, LibP2pNetworkService, network::NetworkEvent,
+        AppConfig, InMemoryEventPublisher, LibP2pNetworkService,
+        data_dir::DataDir,
+        network::{NetworkEvent, PeerStatus},
     },
+    node::Node,
 };
 
 #[derive(Parser)]
@@ -26,6 +40,13 @@ struct Cli {
     /// Reduce console logging noise (overrides env log level to warnings)
     #[arg(long, global = true, default_value_t = false)]
     quiet: bool,
+
+    /// Where the node keeps its identity and other data. Commands use the node
+    /// that is running in this directory. [default: .cipherstream in the home
+    /// directory]
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -34,14 +55,17 @@ struct Cli {
 enum Commands {
     /// Start a new peer node
     Start {
-        /// Optional port to listen on
+        /// Port to listen on (0 picks a free one)
         #[arg(short, long, default_value_t = 8000)]
         port: u16,
 
-        /// Optional data directory for storing node data
-        #[arg(long, default_value = ".cipherstream")]
-        data_dir: String,
+        /// Stay off the public DHT. Other peers then need to be on the local
+        /// network, or connected to by address.
+        #[arg(long)]
+        local_only: bool,
     },
+    /// Show the peer ID and addresses of the running node
+    Status,
     /// Send a file to a peer
     Send {
         /// Path to the file to send
@@ -52,14 +76,18 @@ enum Commands {
         #[arg(short, long)]
         peer: String,
     },
-    /// Connect to a specific peer
+    /// Connect the running node to a peer
     Connect {
-        /// Peer ID to connect to
-        #[arg(short, long)]
+        /// Peer ID or address, for example /ip4/192.0.2.1/tcp/8000
         peer: String,
     },
-    /// List discovered peers
-    Peers,
+    /// List the peers of the running node
+    Peers {
+        /// Include peers that do not run CipherStream. Nodes connect to these to
+        /// take part in the public DHT.
+        #[arg(short, long)]
+        all: bool,
+    },
     /// Discover peers for a short period and print events
     Discover {
         /// Duration in seconds to listen for discovery events
@@ -71,18 +99,22 @@ enum Commands {
     },
 }
 
-// Function to initialize tracing and file logging
-// Returns a WorkerGuard that must be kept alive for logs to be written
-fn init_logging(log_file_prefix: &str, quiet: bool) -> DomainResult<WorkerGuard> {
-    // Create a directory for logs if it doesn't exist
-    std::fs::create_dir_all("logs")?;
+/// Log a node to standard output, and to files in `log_dir`.
+///
+/// Returns a WorkerGuard that must be kept alive for logs to be written
+fn init_node_logging(log_dir: &Path, quiet: bool) -> DomainResult<WorkerGuard> {
+    const FILE_PREFIX: &str = "cipherstream_node";
 
     // File rotation policy
     let roll_env = std::env::var("CIPHERSTREAM_LOG_ROLL").unwrap_or_else(|_| "daily".to_string());
-    let file_appender = match roll_env.as_str() {
-        "hourly" => tracing_appender::rolling::hourly("logs", log_file_prefix),
-        _ => tracing_appender::rolling::daily("logs", log_file_prefix),
-    };
+    let file_appender = RollingFileAppender::builder()
+        .rotation(match roll_env.as_str() {
+            "hourly" => Rotation::HOURLY,
+            _ => Rotation::DAILY,
+        })
+        .filename_prefix(FILE_PREFIX)
+        .build(log_dir)
+        .map_err(|e| format!("Failed to log to {}: {e}", log_dir.display()))?;
     let (non_blocking_appender, guard) = tracing_appender::non_blocking(file_appender);
 
     // File format (text or json)
@@ -103,83 +135,134 @@ fn init_logging(log_file_prefix: &str, quiet: bool) -> DomainResult<WorkerGuard>
             .boxed()
     };
 
-    let console_json = std::env::var("CIPHERSTREAM_LOG_FORMAT").ok().as_deref() == Some("json");
-    // Build console layer with a uniform type by boxing the layer
-    let console_layer = if console_json {
-        fmt::layer().json().with_writer(std::io::stdout).boxed()
-    } else {
-        fmt::layer().with_writer(std::io::stdout).boxed()
-    };
-
-    // Determine log level with priority:
-    // 1) quiet flag -> force warnings
-    // 2) CIPHERSTREAM_LOG_LEVEL env var
-    // 3) RUST_LOG env var
-    // 4) sensible default
-    let filter = if quiet {
-        EnvFilter::new("warn,libp2p_swarm=warn")
-    } else if let Ok(level) = std::env::var("CIPHERSTREAM_LOG_LEVEL") {
-        EnvFilter::new(format!("{level},libp2p_swarm=warn"))
-    } else {
-        EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("info,libp2p_swarm=warn"))
-    };
-
     tracing_subscriber::registry()
-        .with(filter)
-        .with(console_layer)
+        .with(log_filter(quiet, "info"))
+        .with(console_layer(BoxMakeWriter::new(std::io::stdout)))
         .with(file_layer)
         .init();
 
     Ok(guard)
 }
 
-#[tokio::main]
-async fn main() -> DomainResult<()> {
-    let cli = Cli::parse();
+/// Log a command to standard error, so that its output can be used by scripts
+fn init_command_logging(quiet: bool) {
+    let console_layer =
+        console_layer(BoxMakeWriter::new(std::io::stderr)).with_filter(log_filter(quiet, "warn"));
+    tracing_subscriber::registry().with(console_layer).init();
+}
 
-    // Determine log file prefix based on command (basic example)
-    // This guard needs to stay in scope, otherwise logs stop writing.
-    let _guard = init_logging("cipherstream_node", cli.quiet)?;
+fn console_layer<S>(writer: BoxMakeWriter) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    let console_json = std::env::var("CIPHERSTREAM_LOG_FORMAT").ok().as_deref() == Some("json");
+    if console_json {
+        fmt::layer().json().with_writer(writer).boxed()
+    } else {
+        fmt::layer().with_writer(writer).boxed()
+    }
+}
+
+/// Determine log level with priority:
+/// 1) quiet flag -> force warnings
+/// 2) CIPHERSTREAM_LOG_LEVEL env var
+/// 3) RUST_LOG env var
+/// 4) the given default
+fn log_filter(quiet: bool, default: &str) -> EnvFilter {
+    if quiet {
+        EnvFilter::new("warn,libp2p_swarm=warn")
+    } else if let Ok(level) = std::env::var("CIPHERSTREAM_LOG_LEVEL") {
+        EnvFilter::new(format!("{level},libp2p_swarm=warn"))
+    } else {
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(format!("{default},libp2p_swarm=warn")))
+    }
+}
+
+fn print_peers(peers: &[PeerStatus], all: bool) {
+    let shown: Vec<_> = peers
+        .iter()
+        .filter(|peer| all || peer.cipherstream || peer.local)
+        .collect();
+    if shown.is_empty() {
+        println!("No peers found yet");
+    } else {
+        println!("{:<52}  {:<13}  ADDRESS", "PEER ID", "STATUS");
+    }
+    for peer in &shown {
+        let status = match (peer.connected, peer.local) {
+            (true, _) => "connected",
+            (false, true) => "local network",
+            (false, false) => "disconnected",
+        };
+        // Unknown if the peer connected to us
+        let address = peer.addresses.first().map_or("-", String::as_str);
+        println!("{:<52}  {status:<13}  {address}", peer.id);
+    }
+    let hidden = peers.len() - shown.len();
+    if hidden > 0 {
+        println!("Not shown: {hidden} peers of the public DHT (use --all)");
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> DomainResult<()> {
+    let data_dir = cli
+        .data_dir
+        .unwrap_or_else(|| AppConfig::default().data_directory);
+
+    if !matches!(cli.command, Commands::Start { .. }) {
+        init_command_logging(cli.quiet);
+    }
 
     match cli.command {
-        Commands::Start { port, data_dir } => {
+        Commands::Start { port, local_only } => {
+            // First, as everything else would write to the files of another node
+            // that is already running
+            let dir = DataDir::open(&data_dir)?;
+            // This guard needs to stay in scope, otherwise logs stop writing.
+            let _guard = init_node_logging(&data_dir.join("logs"), cli.quiet)?;
             info!("Starting node on port {}...", port);
 
             // Create application configuration
-            let config = AppConfig {
+            let mut config = AppConfig {
                 default_port: port,
                 data_directory: data_dir.clone(),
-                download_directory: format!("{}/downloads", data_dir),
+                download_directory: data_dir.join("downloads"),
                 ..AppConfig::default()
             };
+            if local_only {
+                config.network.bootstrap_peers.clear();
+            }
 
             // Initialize application service
-            let app_service = ApplicationService::new(config.clone()).await?;
-            info!(
-                "Using data directory: {}",
-                app_service.config().data_directory
-            );
+            let app_service = ApplicationService::new(config).await?;
+            info!("Using data directory: {}", data_dir.display());
 
-            // Initialize event publisher
-            let event_publisher = std::sync::Arc::new(InMemoryEventPublisher::new());
-
-            // Initialize libp2p network service
-            let network_service =
-                LibP2pNetworkService::new(std::sync::Arc::new(config), event_publisher)
-                    .await
-                    .map_err(|e| format!("Failed to create network service: {}", e))?;
-
-            let peer_id = network_service.local_peer_id();
-            info!("Local peer id: {}", peer_id);
-
-            // Start the network service
-            network_service.start_listening(port).await?;
+            let event_publisher = Arc::new(InMemoryEventPublisher::new());
+            let _node = Node::start(app_service.config.clone(), event_publisher, dir).await?;
             info!("Node started on port {}", port);
 
             // Returning, rather than being killed, flushes the log file
             tokio::signal::ctrl_c().await?;
             info!("Shutting down");
+        }
+        Commands::Status => {
+            let status = control::status(&data_dir).await?;
+            println!("Peer ID: {}", status.peer_id);
+            for address in status.addresses {
+                println!("Address: {address}");
+            }
         }
         Commands::Send { file, peer } => {
             if !file.exists() {
@@ -204,22 +287,12 @@ async fn main() -> DomainResult<()> {
             );
         }
         Commands::Connect { peer } => {
-            // Parse peer ID using new structure
-            let peer_id = PeerId::from_string(peer);
-
-            info!("Connecting to peer: {}", peer_id.as_str());
-            println!("Connection functionality will be implemented with new modular architecture.");
+            let peer_id = control::connect(&data_dir, peer).await?;
+            println!("Connected to {peer_id}");
         }
-        Commands::Peers => {
-            info!("Listing peers...");
-
-            // In the new architecture, peer discovery would be done through the running network service
-            // For now, we'll show a message about how to use the new system
-            println!("Peer discovery is available when the node is running.");
-            println!("To see connected peers, start a node with: cargo run -- start --port 8000");
-            println!(
-                "The node will automatically discover and connect to other peers in the network."
-            );
+        Commands::Peers { all } => {
+            let peers = control::peers(&data_dir).await?;
+            print_peers(&peers, all);
         }
         Commands::Discover {
             duration_secs,
@@ -235,11 +308,10 @@ async fn main() -> DomainResult<()> {
                 default_port: port,
                 ..AppConfig::default()
             };
-            let event_publisher = std::sync::Arc::new(InMemoryEventPublisher::new());
-            let network_service =
-                LibP2pNetworkService::new(std::sync::Arc::new(config), event_publisher)
-                    .await
-                    .map_err(|e| format!("Failed to create network service: {}", e))?;
+            let event_publisher = Arc::new(InMemoryEventPublisher::new());
+            let network_service = LibP2pNetworkService::new(Arc::new(config), event_publisher)
+                .await
+                .map_err(|e| format!("Failed to create network service: {}", e))?;
 
             network_service.start_listening(port).await?;
 

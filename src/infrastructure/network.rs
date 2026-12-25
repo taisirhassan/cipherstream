@@ -5,7 +5,7 @@ use crate::core::{
 use crate::file_transfer::{
     FileTransferCodec, FileTransferProtocol, ProtocolRequest, ProtocolResponse,
 };
-use crate::infrastructure::config::AppConfig;
+use crate::infrastructure::{config::AppConfig, data_dir::DataDir};
 use async_trait::async_trait;
 use futures::stream::StreamExt;
 use libp2p::{
@@ -14,11 +14,16 @@ use libp2p::{
     gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
     noise, request_response,
-    swarm::{NetworkBehaviour, SwarmEvent, behaviour::toggle::Toggle, dial_opts::DialOpts},
+    swarm::{
+        ConnectionId, NetworkBehaviour, SwarmEvent,
+        behaviour::toggle::Toggle,
+        dial_opts::{DialOpts, PeerCondition},
+    },
     tcp, yamux,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
@@ -46,6 +51,9 @@ mod behaviour {
 }
 
 type Kademlia = kad::Behaviour<kad::store::MemoryStore>;
+
+/// Tells peers that we run CipherStream
+const PROTOCOL_VERSION: &str = "/cipherstream/1.0.0";
 
 /// How many unread events are kept. Beyond that, network events push out the
 /// oldest one, and domain events are dropped.
@@ -85,35 +93,53 @@ pub enum NetworkEvent {
     },
 }
 
-/// Commands that can be sent to the network service
+/// Where the outcome of a command goes. The caller may have stopped waiting, in
+/// which case nobody needs it.
+type Reply<T> = oneshot::Sender<DomainResult<T>>;
+
+/// Commands for the task that owns the swarm
 #[derive(Debug)]
-pub enum NetworkCommand {
-    StartListening {
-        port: u16,
-        /// Reports whether the port could be bound
-        result: oneshot::Sender<DomainResult<()>>,
-    },
-    ConnectToPeer(Multiaddr),
-    SendFileRequest {
-        peer_id: PeerId,
-        request: ProtocolRequest,
-    },
-    SubscribeTopic(String),
+enum NetworkCommand {
+    Listen(u16, Reply<()>),
+    /// Answered once the connection is open, or could not be opened
+    Connect(Multiaddr, Reply<PeerId>),
+    ListPeers(Reply<Vec<PeerStatus>>),
+    ListAddresses(Reply<Vec<Multiaddr>>),
+    SendFileRequest(PeerId, ProtocolRequest, Reply<()>),
+    SubscribeTopic(String, Reply<()>),
     PublishMessage {
         topic: String,
         data: Vec<u8>,
+        reply: Reply<()>,
     },
     // Advanced peer discovery commands
-    BootstrapKademlia(Vec<Multiaddr>),
-    FindClosestPeers(PeerId),
-    AddKademliaAddress {
-        peer_id: PeerId,
-        addr: Multiaddr,
-    },
+    BootstrapKademlia(Vec<Multiaddr>, Reply<()>),
+    FindClosestPeers(PeerId, Reply<()>),
+    AddKademliaAddress(PeerId, Multiaddr, Reply<()>),
 }
 
-/// Peers with at least one open connection, shared with the swarm task
-type ConnectedPeers = Arc<RwLock<HashSet<PeerId>>>;
+/// What we know about a peer that is connected or on the local network
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub id: String,
+    /// Where the peer accepts connections, as far as we know. If it connected to
+    /// us, that does not tell.
+    pub addresses: Vec<String>,
+    pub connected: bool,
+    /// Found on the local network
+    pub local: bool,
+    /// Runs CipherStream, as opposed to other software on the public DHT. Only
+    /// known while connected.
+    pub cipherstream: bool,
+}
+
+/// What other peers need to know to connect to this node
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub peer_id: String,
+    /// Each one ends in the peer ID, and is accepted by [`parse_peer`]
+    pub addresses: Vec<String>,
+}
 
 /// Network service implementation using libp2p.
 ///
@@ -121,19 +147,34 @@ type ConnectedPeers = Arc<RwLock<HashSet<PeerId>>>;
 pub struct LibP2pNetworkService {
     command_tx: mpsc::UnboundedSender<NetworkCommand>,
     event_rx: Mutex<broadcast::Receiver<NetworkEvent>>,
-    connected_peers: ConnectedPeers,
     local_peer_id: PeerId,
-    dht_enabled: bool,
 }
 
 impl LibP2pNetworkService {
-    /// Create a new libp2p network service
+    /// Create a network service with a new identity, so with a new peer ID
     pub async fn new(
         config: Arc<AppConfig>,
         event_publisher: Arc<dyn EventPublisher>,
     ) -> DomainResult<Self> {
-        // The identity is not persisted: every run gets a new peer ID
-        let local_key = identity::Keypair::generate_ed25519();
+        let identity = identity::Keypair::generate_ed25519();
+        Self::build(config, event_publisher, identity, None)
+    }
+
+    /// Create a network service with the identity that is kept in `dir`
+    pub async fn with_data_dir(
+        config: Arc<AppConfig>,
+        event_publisher: Arc<dyn EventPublisher>,
+        dir: Arc<DataDir>,
+    ) -> DomainResult<Self> {
+        Self::build(config, event_publisher, dir.identity()?, Some(dir))
+    }
+
+    fn build(
+        config: Arc<AppConfig>,
+        event_publisher: Arc<dyn EventPublisher>,
+        local_key: identity::Keypair,
+        data_dir: Option<Arc<DataDir>>,
+    ) -> DomainResult<Self> {
         let local_peer_id = PeerId::from(local_key.public());
 
         info!("Local peer id: {}", local_peer_id);
@@ -153,7 +194,7 @@ impl LibP2pNetworkService {
 
         // Configure identify
         let identify = identify::Behaviour::new(identify::Config::new(
-            "/cipherstream/1.0.0".to_string(),
+            PROTOCOL_VERSION.to_string(),
             local_key.public(),
         ));
 
@@ -226,14 +267,18 @@ impl LibP2pNetworkService {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = broadcast::channel(EVENT_BUFFER);
         let (domain_event_tx, domain_event_rx) = mpsc::channel(EVENT_BUFFER);
-        let connected_peers = ConnectedPeers::default();
 
         let task = SwarmTask {
             swarm,
             event_tx,
             domain_event_tx,
-            connected_peers: connected_peers.clone(),
             bootstrapped: !dht_enabled,
+            connections: HashMap::new(),
+            local_peers: HashMap::new(),
+            cipherstream_peers: HashSet::new(),
+            dials: HashMap::new(),
+            lookups: HashMap::new(),
+            _data_dir: data_dir,
         };
         tokio::spawn(task.run(command_rx));
         tokio::spawn(publish_domain_events(domain_event_rx, event_publisher));
@@ -241,27 +286,29 @@ impl LibP2pNetworkService {
         Ok(Self {
             command_tx,
             event_rx: Mutex::new(event_rx),
-            connected_peers,
             local_peer_id,
-            dht_enabled,
         })
+    }
+
+    /// Have the swarm task run a command, and wait for the outcome
+    async fn run<T>(&self, command: impl FnOnce(Reply<T>) -> NetworkCommand) -> DomainResult<T> {
+        let (reply, outcome) = oneshot::channel();
+        // If the task is gone, this drops the command and with it the reply
+        let _ = self.command_tx.send(command(reply));
+        outcome.await.map_err(|_| "Network task stopped")?
     }
 
     /// Start listening on `port` (0 picks a free one), returning once it is bound
     pub async fn start(&self, port: u16) -> DomainResult<()> {
-        let (result, bound) = oneshot::channel();
-        self.command_tx
-            .send(NetworkCommand::StartListening { port, result })
-            .map_err(|e| format!("Failed to send start command: {}", e))?;
-        bound.await.map_err(|_| "Network task stopped")?
+        self.run(|reply| NetworkCommand::Listen(port, reply)).await
     }
 
-    /// Connect to a specific peer
-    pub async fn connect_to_peer(&self, addr: Multiaddr) -> DomainResult<()> {
-        self.command_tx
-            .send(NetworkCommand::ConnectToPeer(addr))
-            .map_err(|e| format!("Failed to send connect command: {}", e))?;
-        Ok(())
+    /// Connect to a peer, returning once the connection is open.
+    ///
+    /// An address of only `/p2p/<peer ID>` connects to a peer found on the local
+    /// network, or looks up its address in the DHT.
+    pub async fn connect_to_peer(&self, addr: Multiaddr) -> DomainResult<PeerId> {
+        self.run(|reply| NetworkCommand::Connect(addr, reply)).await
     }
 
     /// Send a file transfer request
@@ -270,39 +317,42 @@ impl LibP2pNetworkService {
         peer_id: PeerId,
         request: ProtocolRequest,
     ) -> DomainResult<()> {
-        self.command_tx
-            .send(NetworkCommand::SendFileRequest { peer_id, request })
-            .map_err(|e| format!("Failed to send file request command: {}", e))?;
-        Ok(())
+        self.run(|reply| NetworkCommand::SendFileRequest(peer_id, request, reply))
+            .await
     }
 
     /// Subscribe to a gossipsub topic
     pub async fn subscribe_topic(&self, topic: &str) -> DomainResult<()> {
-        self.command_tx
-            .send(NetworkCommand::SubscribeTopic(topic.to_string()))
-            .map_err(|e| format!("Failed to send subscribe command: {}", e))?;
-        Ok(())
+        self.run(|reply| NetworkCommand::SubscribeTopic(topic.to_string(), reply))
+            .await
     }
 
-    /// Publish a message to a gossipsub topic
+    /// Publish a message to a gossipsub topic. Fails if no connected peer has
+    /// subscribed to it.
     pub async fn publish_message(&self, topic: &str, data: Vec<u8>) -> DomainResult<()> {
-        self.command_tx
-            .send(NetworkCommand::PublishMessage {
-                topic: topic.to_string(),
-                data,
-            })
-            .map_err(|e| format!("Failed to send publish command: {}", e))?;
-        Ok(())
+        self.run(|reply| NetworkCommand::PublishMessage {
+            topic: topic.to_string(),
+            data,
+            reply,
+        })
+        .await
     }
 
-    /// Get the peers we currently have an open connection to
-    pub async fn get_connected_peers(&self) -> Vec<PeerId> {
-        self.connected_peers
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .copied()
-            .collect()
+    /// Get the peers that are connected or on the local network
+    pub async fn peers(&self) -> DomainResult<Vec<PeerStatus>> {
+        self.run(NetworkCommand::ListPeers).await
+    }
+
+    /// Get the peer ID and addresses of this node
+    pub async fn status(&self) -> DomainResult<NodeStatus> {
+        let addresses = self.run(NetworkCommand::ListAddresses).await?;
+        Ok(NodeStatus {
+            peer_id: self.local_peer_id.to_string(),
+            addresses: addresses
+                .into_iter()
+                .map(|addr| addr.with(Protocol::P2p(self.local_peer_id)).to_string())
+                .collect(),
+        })
     }
 
     /// Get local peer ID
@@ -313,39 +363,23 @@ impl LibP2pNetworkService {
     // Advanced peer discovery methods. These fail if the DHT is off, see
     // `NetworkConfig::bootstrap_peers`.
 
-    fn require_dht(&self) -> DomainResult<()> {
-        if self.dht_enabled {
-            Ok(())
-        } else {
-            Err(DHT_DISABLED.into())
-        }
-    }
-
     /// Bootstrap the Kademlia DHT with known peers
     pub async fn bootstrap_kademlia(&self, bootstrap_peers: Vec<Multiaddr>) -> DomainResult<()> {
-        self.require_dht()?;
-        self.command_tx
-            .send(NetworkCommand::BootstrapKademlia(bootstrap_peers))
-            .map_err(|e| format!("Failed to send bootstrap command: {}", e))?;
-        Ok(())
+        self.run(|reply| NetworkCommand::BootstrapKademlia(bootstrap_peers, reply))
+            .await
     }
 
-    /// Find closest peers to a target peer ID using Kademlia
+    /// Start looking for the peers closest to a target peer ID using Kademlia.
+    /// They are reported as [`NetworkEvent::PeerDiscovered`].
     pub async fn find_closest_peers(&self, target: PeerId) -> DomainResult<()> {
-        self.require_dht()?;
-        self.command_tx
-            .send(NetworkCommand::FindClosestPeers(target))
-            .map_err(|e| format!("Failed to send find peers command: {}", e))?;
-        Ok(())
+        self.run(|reply| NetworkCommand::FindClosestPeers(target, reply))
+            .await
     }
 
     /// Add a peer address to the Kademlia routing table
     pub async fn add_kademlia_address(&self, peer_id: PeerId, addr: Multiaddr) -> DomainResult<()> {
-        self.require_dht()?;
-        self.command_tx
-            .send(NetworkCommand::AddKademliaAddress { peer_id, addr })
-            .map_err(|e| format!("Failed to send add address command: {}", e))?;
-        Ok(())
+        self.run(|reply| NetworkCommand::AddKademliaAddress(peer_id, addr, reply))
+            .await
     }
 
     /// Collect network events for a fixed duration and return the most recent ones,
@@ -389,9 +423,21 @@ struct SwarmTask {
     swarm: Swarm<CipherStreamBehaviour>,
     event_tx: broadcast::Sender<NetworkEvent>,
     domain_event_tx: mpsc::Sender<DomainEvent>,
-    connected_peers: ConnectedPeers,
     /// Whether joining the DHT has been started, or is not wanted
     bootstrapped: bool,
+    /// The open connections, with the address if it was us who connected
+    connections: HashMap<ConnectionId, (PeerId, Option<Multiaddr>)>,
+    /// Peers that currently announce themselves on the local network
+    local_peers: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Connected peers that run CipherStream
+    cipherstream_peers: HashSet<PeerId>,
+    /// Callers waiting for a connection they asked for
+    dials: HashMap<ConnectionId, Reply<PeerId>>,
+    /// Callers waiting for the DHT to find the peer they want to connect to
+    lookups: HashMap<kad::QueryId, (PeerId, Reply<PeerId>)>,
+    /// Keeps other nodes from using our identity until the swarm is gone. Hence
+    /// this comes after it, as fields are dropped in order.
+    _data_dir: Option<Arc<DataDir>>,
 }
 
 impl SwarmTask {
@@ -401,9 +447,7 @@ impl SwarmTask {
                 command = command_rx.recv() => {
                     // The service was dropped, so nobody can use this swarm any more
                     let Some(command) = command else { break };
-                    if let Err(e) = self.handle_command(command) {
-                        error!("Error handling command: {}", e);
-                    }
+                    self.handle_command(command);
                 }
                 event = self.swarm.select_next_some() => self.handle_swarm_event(event),
             }
@@ -411,65 +455,193 @@ impl SwarmTask {
     }
 
     /// Handle commands sent to the swarm
-    fn handle_command(&mut self, command: NetworkCommand) -> DomainResult<()> {
-        let behaviour = self.swarm.behaviour_mut();
+    fn handle_command(&mut self, command: NetworkCommand) {
         match command {
-            NetworkCommand::StartListening { port, result } => {
-                // The caller may have stopped waiting, in which case nobody needs the result
-                let _ = result.send(self.listen(port));
+            NetworkCommand::Listen(port, reply) => {
+                let _ = reply.send(self.listen(port));
             }
-            NetworkCommand::ConnectToPeer(addr) => {
-                self.swarm
-                    .dial(addr.clone())
-                    .map_err(|e| format!("Failed to dial {}: {}", addr, e))?;
+            NetworkCommand::Connect(addr, reply) => self.connect(addr, reply),
+            NetworkCommand::ListPeers(reply) => {
+                let _ = reply.send(Ok(self.list_peers()));
             }
-            NetworkCommand::SendFileRequest { peer_id, request } => {
+            NetworkCommand::ListAddresses(reply) => {
+                let _ = reply.send(Ok(self.swarm.listeners().cloned().collect()));
+            }
+            NetworkCommand::SendFileRequest(peer_id, request, reply) => {
+                let behaviour = self.swarm.behaviour_mut();
                 behaviour.request_response.send_request(&peer_id, request);
                 info!("Sent file transfer request to {}", peer_id);
+                let _ = reply.send(Ok(()));
             }
-            NetworkCommand::SubscribeTopic(topic) => {
-                let topic = gossipsub::IdentTopic::new(topic);
-                behaviour
-                    .gossipsub
-                    .subscribe(&topic)
-                    .map_err(|e| format!("Failed to subscribe to topic: {}", e))?;
-                info!("Subscribed to topic: {}", topic);
+            NetworkCommand::SubscribeTopic(topic, reply) => {
+                let _ = reply.send(self.subscribe(topic));
             }
-            NetworkCommand::PublishMessage { topic, data } => {
-                let topic = gossipsub::IdentTopic::new(topic);
-                behaviour
-                    .gossipsub
-                    .publish(topic.clone(), data)
-                    .map_err(|e| format!("Failed to publish message: {}", e))?;
-                info!("Published message to topic: {}", topic);
+            NetworkCommand::PublishMessage { topic, data, reply } => {
+                let _ = reply.send(self.publish_gossip(topic, data));
             }
-            NetworkCommand::BootstrapKademlia(peers) => {
-                let kademlia = behaviour.kademlia.as_mut().ok_or(DHT_DISABLED)?;
-                // Bootstrapping queries the routing table, so fill that first
-                for addr in peers {
-                    if let Some(peer_id) = peer_id_of(&addr) {
-                        kademlia.add_address(&peer_id, addr);
-                    } else {
-                        warn!("Ignoring bootstrap peer without a peer ID: {addr}");
-                    }
-                }
-                kademlia
-                    .bootstrap()
-                    .map_err(|e| format!("Kademlia bootstrap failed: {}", e))?;
-                info!("Kademlia bootstrap started");
+            NetworkCommand::BootstrapKademlia(peers, reply) => {
+                let _ = reply.send(self.bootstrap_kademlia(peers));
             }
-            NetworkCommand::FindClosestPeers(peer_id) => {
-                let kademlia = behaviour.kademlia.as_mut().ok_or(DHT_DISABLED)?;
-                kademlia.get_closest_peers(peer_id);
-                debug!("Kademlia finding closest peers to {}", peer_id);
+            NetworkCommand::FindClosestPeers(peer_id, reply) => {
+                let _ = reply.send(self.kademlia().map(|kademlia| {
+                    kademlia.get_closest_peers(peer_id);
+                    debug!("Kademlia finding closest peers to {}", peer_id);
+                }));
             }
-            NetworkCommand::AddKademliaAddress { peer_id, addr } => {
-                let kademlia = behaviour.kademlia.as_mut().ok_or(DHT_DISABLED)?;
-                info!("Kademlia adding address {} for peer {}", addr, peer_id);
-                kademlia.add_address(&peer_id, addr);
+            NetworkCommand::AddKademliaAddress(peer_id, addr, reply) => {
+                let _ = reply.send(self.kademlia().map(|kademlia| {
+                    info!("Kademlia adding address {} for peer {}", addr, peer_id);
+                    kademlia.add_address(&peer_id, addr);
+                }));
             }
         }
+    }
+
+    fn kademlia(&mut self) -> DomainResult<&mut Kademlia> {
+        let kademlia = self.swarm.behaviour_mut().kademlia.as_mut();
+        Ok(kademlia.ok_or(DHT_DISABLED)?)
+    }
+
+    fn subscribe(&mut self, topic: String) -> DomainResult<()> {
+        let topic = gossipsub::IdentTopic::new(topic);
+        let gossipsub = &mut self.swarm.behaviour_mut().gossipsub;
+        gossipsub
+            .subscribe(&topic)
+            .map_err(|e| format!("Failed to subscribe to topic: {}", e))?;
+        info!("Subscribed to topic: {}", topic);
         Ok(())
+    }
+
+    fn publish_gossip(&mut self, topic: String, data: Vec<u8>) -> DomainResult<()> {
+        let topic = gossipsub::IdentTopic::new(topic);
+        let gossipsub = &mut self.swarm.behaviour_mut().gossipsub;
+        gossipsub
+            .publish(topic.clone(), data)
+            .map_err(|e| match e {
+                gossipsub::PublishError::NoPeersSubscribedToTopic => {
+                    format!("No connected peer has subscribed to {topic}")
+                }
+                e => format!("Failed to publish message: {e}"),
+            })?;
+        info!("Published message to topic: {}", topic);
+        Ok(())
+    }
+
+    fn bootstrap_kademlia(&mut self, peers: Vec<Multiaddr>) -> DomainResult<()> {
+        let kademlia = self.kademlia()?;
+        // Bootstrapping queries the routing table, so fill that first
+        for addr in peers {
+            if let Some(peer_id) = peer_id_of(&addr) {
+                kademlia.add_address(&peer_id, addr);
+            } else {
+                warn!("Ignoring bootstrap peer without a peer ID: {addr}");
+            }
+        }
+        kademlia
+            .bootstrap()
+            .map_err(|e| format!("Kademlia bootstrap failed: {}", e))?;
+        info!("Kademlia bootstrap started");
+        Ok(())
+    }
+
+    /// Connect to the peer at `addr`, or if that is only a peer ID, to wherever
+    /// the peer can be found
+    fn connect(&mut self, addr: Multiaddr, reply: Reply<PeerId>) {
+        let Some(peer_id) = peer_id_of(&addr) else {
+            let connected = self.connections.values().find(|(peer_id, dialed)| {
+                let addr = addr.clone().with(Protocol::P2p(*peer_id));
+                dialed.as_ref() == Some(&addr)
+            });
+            if let Some((peer_id, _)) = connected {
+                let _ = reply.send(Ok(*peer_id));
+                return;
+            }
+            let dial = DialOpts::unknown_peer_id().address(addr);
+            return self.dial(dial.allocate_new_port().build(), reply);
+        };
+
+        if peer_id == *self.swarm.local_peer_id() {
+            let _ = reply.send(Err("This is the peer ID of this node itself".into()));
+        } else if self.swarm.is_connected(&peer_id) {
+            let _ = reply.send(Ok(peer_id));
+        } else if addr.iter().count() > 1 {
+            self.dial_peer(peer_id, vec![addr], reply);
+        } else if let Some(addresses) = self.local_peers.get(&peer_id) {
+            self.dial_peer(peer_id, addresses.clone(), reply);
+        } else if let Ok(kademlia) = self.kademlia() {
+            info!("Looking up the address of {}", peer_id);
+            let query = kademlia.get_closest_peers(peer_id);
+            self.lookups.insert(query, (peer_id, reply));
+        } else {
+            let error = format!("{peer_id} is not on the local network, so its address is needed");
+            let _ = reply.send(Err(error.into()));
+        }
+    }
+
+    fn dial_peer(&mut self, peer_id: PeerId, addresses: Vec<Multiaddr>, reply: Reply<PeerId>) {
+        let dial = DialOpts::peer_id(peer_id)
+            // An attempt already in progress could be to addresses that do not work
+            .condition(PeerCondition::Always)
+            .addresses(addresses)
+            // See `handle_mdns_event`
+            .allocate_new_port();
+        self.dial(dial.build(), reply);
+    }
+
+    /// Dial, and answer once the outcome is known
+    fn dial(&mut self, dial: DialOpts, reply: Reply<PeerId>) {
+        let connection_id = dial.connection_id();
+        match self.swarm.dial(dial) {
+            Ok(()) => {
+                self.dials.insert(connection_id, reply);
+            }
+            Err(e) => {
+                let _ = reply.send(Err(format!("Failed to connect: {e}").into()));
+            }
+        }
+    }
+
+    /// Continue connecting to a peer whose address was looked up in the DHT
+    fn finish_lookup(&mut self, query: kad::QueryId, found: &[kad::PeerInfo]) {
+        let Some((peer_id, reply)) = self.lookups.remove(&query) else {
+            return;
+        };
+        if self.swarm.is_connected(&peer_id) {
+            // Queries talk to the peers that they find
+            let _ = reply.send(Ok(peer_id));
+        } else if let Some(peer) = found.iter().find(|p| p.peer_id == peer_id) {
+            self.dial_peer(peer_id, peer.addrs.clone(), reply);
+        } else {
+            let _ = reply.send(Err(format!("Could not find an address of {peer_id}").into()));
+        }
+    }
+
+    fn list_peers(&self) -> Vec<PeerStatus> {
+        let mut peers: HashMap<PeerId, Vec<&Multiaddr>> = HashMap::new();
+        // Addresses that worked come first
+        for (peer_id, addr) in self.connections.values() {
+            peers.entry(*peer_id).or_default().extend(addr);
+        }
+        for (peer_id, addresses) in &self.local_peers {
+            let known = peers.entry(*peer_id).or_default();
+            for addr in addresses {
+                if !known.contains(&addr) {
+                    known.push(addr);
+                }
+            }
+        }
+        let mut peers: Vec<PeerStatus> = peers
+            .into_iter()
+            .map(|(peer_id, addresses)| PeerStatus {
+                id: peer_id.to_string(),
+                addresses: addresses.iter().map(ToString::to_string).collect(),
+                connected: self.swarm.is_connected(&peer_id),
+                local: self.local_peers.contains_key(&peer_id),
+                cipherstream: self.cipherstream_peers.contains(&peer_id),
+            })
+            .collect();
+        peers.sort_by(|a, b| a.id.cmp(&b.id));
+        peers
     }
 
     fn listen(&mut self, port: u16) -> DomainResult<()> {
@@ -509,38 +681,59 @@ impl SwarmTask {
             // change whether we are connected to it.
             SwarmEvent::ConnectionEstablished {
                 peer_id,
+                connection_id,
+                endpoint,
                 num_established,
                 ..
-            } if num_established.get() == 1 => {
-                info!("Connected to peer: {}", peer_id);
-                self.connected_peers
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(peer_id);
-                self.emit(NetworkEvent::PeerConnected(peer_id));
-                self.publish(DomainEvent::PeerConnected {
-                    peer_id: peer_id.into(),
+            } => {
+                let addr = endpoint.is_dialer().then(|| {
+                    // The peer ID is missing if we did not know who would answer
+                    let addr = endpoint.get_remote_address().clone();
+                    addr.with_p2p(peer_id).unwrap_or_else(|addr| addr)
                 });
+                self.connections.insert(connection_id, (peer_id, addr));
+                if let Some(reply) = self.dials.remove(&connection_id) {
+                    let _ = reply.send(Ok(peer_id));
+                }
+                if num_established.get() == 1 {
+                    info!("Connected to peer: {}", peer_id);
+                    self.emit(NetworkEvent::PeerConnected(peer_id));
+                    self.publish(DomainEvent::PeerConnected {
+                        peer_id: peer_id.into(),
+                    });
+                }
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
-                num_established: 0,
+                connection_id,
+                num_established,
                 ..
             } => {
-                info!("Disconnected from peer: {}", peer_id);
-                self.connected_peers
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&peer_id);
-                self.emit(NetworkEvent::PeerDisconnected(peer_id));
-                self.publish(DomainEvent::PeerDisconnected {
-                    peer_id: peer_id.into(),
-                });
+                self.connections.remove(&connection_id);
+                if num_established == 0 {
+                    info!("Disconnected from peer: {}", peer_id);
+                    self.cipherstream_peers.remove(&peer_id);
+                    self.emit(NetworkEvent::PeerDisconnected(peer_id));
+                    self.publish(DomainEvent::PeerDisconnected {
+                        peer_id: peer_id.into(),
+                    });
+                }
             }
-            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError {
+                connection_id,
+                peer_id,
+                error,
+            } => {
                 // Routine on a public DHT, where many advertised peers are gone
                 let peer = peer_id.map_or("unknown peer".to_string(), |id| id.to_string());
                 debug!("Failed to connect to {peer}: {error}");
+                if let Some(reply) = self.dials.remove(&connection_id) {
+                    let _ = reply.send(match peer_id {
+                        // Another attempt succeeded in the meantime
+                        Some(peer_id) if self.swarm.is_connected(&peer_id) => Ok(peer_id),
+                        _ => Err(format!("Failed to connect: {error}").into()),
+                    });
+                }
             }
             SwarmEvent::Behaviour(event) => match event {
                 CipherStreamBehaviourEvent::RequestResponse(event) => {
@@ -635,6 +828,10 @@ impl SwarmTask {
         match event {
             identify::Event::Received { peer_id, info, .. } => {
                 debug!("Identified peer {}: {}", peer_id, info.protocol_version);
+                // The connection may be gone again by now
+                if info.protocol_version == PROTOCOL_VERSION && self.swarm.is_connected(&peer_id) {
+                    self.cipherstream_peers.insert(peer_id);
+                }
                 // Kademlia does not learn listen addresses of its peers by itself
                 if info.protocols.contains(&kad::PROTOCOL_NAME)
                     && let Some(kademlia) = self.swarm.behaviour_mut().kademlia.as_mut()
@@ -664,6 +861,9 @@ impl SwarmTask {
                     // DHT traffic must not use up the connections to local peers
                     self.swarm.behaviour_mut().limits.bypass_peer_id(&peer_id);
 
+                    let known = self.local_peers.entry(peer_id).or_default();
+                    known.extend(addresses.iter().cloned());
+
                     // The peer discovers us at the same moment and dials back. If
                     // both dialed from their listening port, TCP would merge the
                     // attempts into one connection with two initiators, and the
@@ -681,12 +881,15 @@ impl SwarmTask {
             // Only the advertisement expired. An open connection stays usable,
             // and its end is reported by `ConnectionClosed`.
             mdns::Event::Expired(list) => {
-                let behaviour = self.swarm.behaviour_mut();
                 for (peer_id, addr) in list {
                     debug!("mDNS record expired: {} at {}", peer_id, addr);
-                    // It may still be known under another address
-                    if !behaviour.mdns.discovered_nodes().any(|id| *id == peer_id) {
-                        behaviour.limits.remove_peer_id(&peer_id);
+                    if let Some(known) = self.local_peers.get_mut(&peer_id) {
+                        known.retain(|a| *a != addr);
+                        // It may still be known under another address
+                        if known.is_empty() {
+                            self.local_peers.remove(&peer_id);
+                            self.swarm.behaviour_mut().limits.remove_peer_id(&peer_id);
+                        }
                     }
                 }
             }
@@ -696,12 +899,18 @@ impl SwarmTask {
     /// Handle Kademlia events
     fn handle_kademlia_event(&mut self, event: kad::Event) {
         match event {
-            kad::Event::OutboundQueryProgressed { result, .. } => match result {
-                kad::QueryResult::GetClosestPeers(Ok(kad::GetClosestPeersOk { peers, .. })) => {
+            kad::Event::OutboundQueryProgressed { id, result, .. } => match result {
+                kad::QueryResult::GetClosestPeers(result) => {
+                    // A query that runs out of time still reports what it found
+                    let peers = match result {
+                        Ok(kad::GetClosestPeersOk { peers, .. }) => peers,
+                        Err(kad::GetClosestPeersError::Timeout { peers, .. }) => peers,
+                    };
                     debug!("Kademlia found {} close peers", peers.len());
-                    for peer in peers {
+                    for peer in &peers {
                         self.announce_discovered(peer.peer_id, &peer.addrs);
                     }
+                    self.finish_lookup(id, &peers);
                 }
                 kad::QueryResult::Bootstrap(Ok(kad::BootstrapOk { num_remaining, .. })) => {
                     if num_remaining == 0 {
@@ -855,6 +1064,20 @@ fn is_dialable(addr: &Multiaddr) -> bool {
         && parts.next().is_none()
 }
 
+/// Read a peer that a user entered, either as a peer ID or as an address
+pub fn parse_peer(peer: &str) -> DomainResult<Multiaddr> {
+    if peer.starts_with('/') {
+        Ok(peer
+            .parse()
+            .map_err(|e| format!("Not a valid address: {peer} ({e})"))?)
+    } else {
+        let peer_id: PeerId = peer
+            .parse()
+            .map_err(|e| format!("Not a valid peer ID: {peer} ({e})"))?;
+        Ok(Protocol::P2p(peer_id).into())
+    }
+}
+
 /// The peer ID at the end of an address, if it has one
 fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
     match addr.iter().last() {
@@ -926,7 +1149,7 @@ mod tests {
     use crate::infrastructure::events::InMemoryEventPublisher;
     use libp2p::{
         core::{ConnectedPoint, Endpoint, transport::PortUse},
-        swarm::{ConnectionId, FromSwarm, behaviour::ConnectionEstablished},
+        swarm::{FromSwarm, behaviour::ConnectionEstablished},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
@@ -1207,16 +1430,27 @@ mod tests {
         let (receiver, sender) = (offline_node().await, offline_node().await);
         let addr = listen(&receiver).await;
 
-        sender.connect_to_peer(addr).await.unwrap();
-        wait_until("both nodes are connected", async || {
-            sender
-                .get_connected_peers()
-                .await
-                .contains(&receiver.local_peer_id())
-                && receiver
-                    .get_connected_peers()
-                    .await
-                    .contains(&sender.local_peer_id())
+        let connected = sender.connect_to_peer(addr.clone()).await.unwrap();
+        assert_eq!(connected, receiver.local_peer_id());
+        // The receiver only sees a port that does not accept connections. It can
+        // know a better one, from the local network.
+        let dialed = addr.clone().with(Protocol::P2p(connected)).to_string();
+        // Connecting again uses the same connection
+        assert_eq!(sender.connect_to_peer(addr).await.unwrap(), connected);
+        let peers = sender.peers().await.unwrap();
+        let addresses = peers.iter().flat_map(|p| &p.addresses);
+        assert_eq!(addresses.filter(|a| **a == dialed).count(), 1);
+        for peer in receiver.peers().await.unwrap() {
+            assert!(!peer.addresses.iter().any(|a| a.contains("127.0.0.1")));
+        }
+        wait_until("both nodes know each other", async || {
+            let sees = async |node: &LibP2pNetworkService, other: PeerId| {
+                let peers = node.peers().await.unwrap();
+                let mut peers = peers.iter().filter(|p| p.id == other.to_string());
+                peers.any(|p| p.connected && p.cipherstream)
+            };
+            sees(&sender, receiver.local_peer_id()).await
+                && sees(&receiver, sender.local_peer_id()).await
         })
         .await;
 
@@ -1247,12 +1481,49 @@ mod tests {
         .await;
 
         // Dropping the service has to stop its swarm and close the connections
-        let sender_id = sender.local_peer_id();
+        let sender_id = sender.local_peer_id().to_string();
         drop(sender);
         wait_until("the dropped node is disconnected", async || {
-            !receiver.get_connected_peers().await.contains(&sender_id)
+            let peers = receiver.peers().await.unwrap();
+            // It can still be listed as a local peer until its mDNS record expires
+            !peers.iter().any(|p| p.id == sender_id && p.connected)
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn connecting_reports_failures() {
+        let (node, other) = (offline_node().await, offline_node().await);
+        let addr = listen(&other).await;
+
+        let ourselves = Protocol::P2p(node.local_peer_id()).into();
+        assert!(node.connect_to_peer(ourselves).await.is_err());
+
+        // Not on the local network, and there is no DHT to look it up in
+        let unknown = Protocol::P2p(PeerId::random());
+        assert!(node.connect_to_peer(unknown.clone().into()).await.is_err());
+
+        // Somebody else answers at this address
+        assert!(node.connect_to_peer(addr.with(unknown)).await.is_err());
+
+        // Nobody answers
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap();
+        let addr = Multiaddr::from(closed.ip()).with(Protocol::Tcp(closed.port()));
+        assert!(node.connect_to_peer(addr).await.is_err());
+    }
+
+    #[test]
+    fn peers_can_be_entered_as_id_or_address() {
+        let id = PeerId::random();
+        let parsed = parse_peer(&id.to_string()).unwrap();
+        assert_eq!(parsed.to_string(), format!("/p2p/{id}"));
+        let addr = format!("/ip4/192.0.2.1/tcp/1/p2p/{id}");
+        assert_eq!(parse_peer(&addr).unwrap().to_string(), addr);
+        assert!(parse_peer("").is_err());
+        assert!(parse_peer("192.0.2.1").is_err());
+        assert!(parse_peer("/ip4/nonsense").is_err());
     }
 
     #[tokio::test]
@@ -1268,7 +1539,7 @@ mod tests {
         wait_until("both topics got the same message twice", async || {
             // Fails until the sender has learned about the subscriptions
             for topic in ["a", "b"] {
-                sender.publish_message(topic, b"hi".to_vec()).await.unwrap();
+                let _ = sender.publish_message(topic, b"hi".to_vec()).await;
             }
             for event in receiver.collect_events_for(Duration::from_millis(50)).await {
                 if let NetworkEvent::GossipMessage { from, topic, data } = event {
@@ -1287,9 +1558,7 @@ mod tests {
         let service = LibP2pNetworkService {
             command_tx: mpsc::unbounded_channel().0,
             event_rx: Mutex::new(event_rx),
-            connected_peers: ConnectedPeers::default(),
             local_peer_id: PeerId::random(),
-            dht_enabled: false,
         };
         let peers: Vec<_> = (0..EVENT_BUFFER + 10).map(|_| PeerId::random()).collect();
         for peer in &peers {
@@ -1332,18 +1601,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_libp2p_network_service_topics() {
-        let config = Arc::new(crate::infrastructure::config::AppConfig::default());
-        let event_publisher = Arc::new(InMemoryEventPublisher::new());
-
-        if let Ok(service) = LibP2pNetworkService::new(config, event_publisher).await {
-            assert!(service.subscribe_topic("test-topic").await.is_ok());
-            assert!(
-                service
-                    .publish_message("test-topic", b"test message".to_vec())
-                    .await
-                    .is_ok()
-            );
-        }
+    async fn publishing_to_nobody_is_an_error() {
+        let node = offline_node().await;
+        // Our own subscription does not count
+        node.subscribe_topic("test-topic").await.unwrap();
+        let result = node.publish_message("test-topic", b"hi".to_vec()).await;
+        assert!(result.is_err());
     }
 }
