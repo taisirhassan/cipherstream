@@ -20,11 +20,10 @@ pub mod control;
 pub mod node;
 
 // Re-export specific items to avoid ambiguous glob re-exports
-pub use application::{ApplicationService, FileSystemService, UseCases};
+pub use application::{ApplicationService, FileSystemService};
 pub use core::crypto;
 pub use core::domain::*;
 pub use core::traits::*;
-pub use file_transfer::{FileTransferCodec, FileTransferProtocol};
 pub use infrastructure::{
     AppConfig, InMemoryEventPublisher, LibP2pNetworkService, RepositoryBuilder,
 };

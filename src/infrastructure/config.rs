@@ -17,33 +17,20 @@ pub struct AppConfig {
     pub download_directory: PathBuf,
     /// 0 picks a free one
     pub default_port: u16,
-    pub max_concurrent_transfers: usize,
-    pub chunk_size: usize,
     pub network: NetworkConfig,
-    pub security: SecurityConfig,
 }
 
 /// Network-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
-    pub listen_addresses: Vec<String>,
     /// Kademlia entry points. Leaving this empty turns the DHT off, so that
     /// peers are only found on the local network.
     pub bootstrap_peers: Vec<String>,
-    pub connection_timeout_seconds: u64,
-    pub keep_alive_interval_seconds: u64,
+    /// Find peers on the local network, and let them find us
+    pub local_discovery: bool,
     /// Peers found on the local network count towards this limit, but are never
     /// refused because of it.
     pub max_connections: usize,
-}
-
-/// Security-specific configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SecurityConfig {
-    pub enable_encryption: bool,
-    pub key_rotation_interval_hours: u64,
-    pub max_file_size_mb: u64,
-    pub allowed_file_extensions: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -55,31 +42,10 @@ impl Default for AppConfig {
             download_directory: data_dir.join("downloads"),
             data_directory: data_dir,
             default_port: 8000,
-            max_concurrent_transfers: 10,
-            chunk_size: 1024 * 1024, // 1MB
             network: NetworkConfig {
-                listen_addresses: vec![
-                    "/ip4/0.0.0.0/tcp/0".to_string(),
-                    "/ip6/::/tcp/0".to_string(),
-                ],
                 bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS.map(String::from).to_vec(),
-                connection_timeout_seconds: 30,
-                keep_alive_interval_seconds: 60,
+                local_discovery: true,
                 max_connections: 100,
-            },
-            security: SecurityConfig {
-                enable_encryption: true,
-                key_rotation_interval_hours: 24,
-                max_file_size_mb: 1024, // 1GB
-                allowed_file_extensions: vec![
-                    "txt".to_string(),
-                    "pdf".to_string(),
-                    "jpg".to_string(),
-                    "png".to_string(),
-                    "doc".to_string(),
-                    "docx".to_string(),
-                    "zip".to_string(),
-                ],
             },
         }
     }
@@ -117,15 +83,6 @@ impl AppConfig {
 
     /// Validate configuration
     pub fn validate(&self) -> DomainResult<()> {
-        if self.chunk_size == 0 {
-            return Err("Chunk size must be greater than 0".into());
-        }
-
-        if self.max_concurrent_transfers == 0 {
-            return Err("Max concurrent transfers must be greater than 0".into());
-        }
-
-        // Validate network config
         if self.network.max_connections == 0 {
             return Err("Max connections must be greater than 0".into());
         }
@@ -146,14 +103,6 @@ impl Configuration for AppConfig {
     fn get_default_port(&self) -> u16 {
         self.default_port
     }
-
-    fn get_max_concurrent_transfers(&self) -> usize {
-        self.max_concurrent_transfers
-    }
-
-    fn get_chunk_size(&self) -> usize {
-        self.chunk_size
-    }
 }
 
 #[cfg(test)]
@@ -164,8 +113,6 @@ mod tests {
     fn test_default_config() {
         let config = AppConfig::default();
         config.validate().expect("Default config should be valid");
-        assert!(config.chunk_size > 0);
-        assert!(config.max_concurrent_transfers > 0);
         assert!(config.default_port > 0);
     }
 

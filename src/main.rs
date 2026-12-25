@@ -1,9 +1,13 @@
+mod console;
+
 use clap::{Parser, Subcommand};
+use console::Progress;
+use libp2p::PeerId;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::info;
 
 // Added for tracing file logging
 use tracing_appender::{
@@ -21,15 +25,11 @@ use tracing_subscriber::{
 use cipherstream::{
     application::ApplicationService,
     control,
-    core::{
-        crypto,
-        domain::PeerId,
-        traits::{DomainResult, NetworkService},
-    },
+    core::traits::{DomainResult, NetworkService},
+    file_transfer::AcceptPolicy,
     infrastructure::{
-        AppConfig, InMemoryEventPublisher, LibP2pNetworkService,
-        data_dir::DataDir,
-        network::{NetworkEvent, PeerStatus},
+        AppConfig, InMemoryEventPublisher, LibP2pNetworkService, data_dir::DataDir,
+        network::NetworkEvent,
     },
     node::Node,
 };
@@ -63,18 +63,47 @@ enum Commands {
         /// network, or connected to by address.
         #[arg(long)]
         local_only: bool,
+
+        /// Accept all files from this peer ID without asking (repeatable).
+        /// Other files are refused if there is no terminal to ask in.
+        #[arg(long, value_name = "PEER_ID")]
+        accept_from: Vec<PeerId>,
+
+        /// Accept all files from anybody without asking
+        #[arg(long)]
+        accept_all: bool,
+
+        /// Where to store received files. [default: downloads in the data
+        /// directory]
+        #[arg(long, value_name = "DIR")]
+        download_dir: Option<PathBuf>,
     },
     /// Show the peer ID and addresses of the running node
     Status,
-    /// Send a file to a peer
+    /// Send a file to a peer, continuing where it stopped if it was interrupted
     Send {
-        /// Path to the file to send
-        #[arg(short, long)]
         file: PathBuf,
 
-        /// Peer ID to send to
-        #[arg(short, long)]
-        peer: String,
+        /// Peer ID or address, for example /ip4/192.0.2.1/tcp/8000
+        #[arg(short, long, value_name = "PEER")]
+        to: String,
+    },
+    /// List the files that are being sent and received, and recent ones
+    Transfers,
+    /// Accept a file that another peer wants to send
+    Accept {
+        /// ID of the transfer, as listed by "transfers"
+        id: u64,
+    },
+    /// Refuse a file that another peer wants to send
+    Refuse {
+        /// ID of the transfer, as listed by "transfers"
+        id: u64,
+    },
+    /// Cancel sending or receiving a file
+    Cancel {
+        /// ID of the transfer, as listed by "transfers"
+        id: u64,
     },
     /// Connect the running node to a peer
     Connect {
@@ -179,30 +208,16 @@ fn log_filter(quiet: bool, default: &str) -> EnvFilter {
     }
 }
 
-fn print_peers(peers: &[PeerStatus], all: bool) {
-    let shown: Vec<_> = peers
-        .iter()
-        .filter(|peer| all || peer.cipherstream || peer.local)
-        .collect();
-    if shown.is_empty() {
-        println!("No peers found yet");
-    } else {
-        println!("{:<52}  {:<13}  ADDRESS", "PEER ID", "STATUS");
-    }
-    for peer in &shown {
-        let status = match (peer.connected, peer.local) {
-            (true, _) => "connected",
-            (false, true) => "local network",
-            (false, false) => "disconnected",
-        };
-        // Unknown if the peer connected to us
-        let address = peer.addresses.first().map_or("-", String::as_str);
-        println!("{:<52}  {status:<13}  {address}", peer.id);
-    }
-    let hidden = peers.len() - shown.len();
-    if hidden > 0 {
-        println!("Not shown: {hidden} peers of the public DHT (use --all)");
-    }
+/// Have the running node send a file, and show the progress until it is received
+async fn send_file(data_dir: &Path, file: &Path, peer: String) -> DomainResult<()> {
+    // The node runs in another directory
+    let path = std::path::absolute(file)?;
+    let mut progress = Progress::new();
+    let report = |transfer: &_| progress.show(transfer);
+    let interrupted = tokio::signal::ctrl_c();
+    let end = control::send_file(data_dir, path, peer, interrupted, report).await;
+    drop(progress);
+    console::report_sent(&end?)
 }
 
 #[tokio::main]
@@ -226,7 +241,13 @@ async fn run(cli: Cli) -> DomainResult<()> {
     }
 
     match cli.command {
-        Commands::Start { port, local_only } => {
+        Commands::Start {
+            port,
+            local_only,
+            accept_from,
+            accept_all,
+            download_dir,
+        } => {
             // First, as everything else would write to the files of another node
             // that is already running
             let dir = DataDir::open(&data_dir)?;
@@ -235,10 +256,12 @@ async fn run(cli: Cli) -> DomainResult<()> {
             info!("Starting node on port {}...", port);
 
             // Create application configuration
+            let download_dir = download_dir.unwrap_or_else(|| data_dir.join("downloads"));
             let mut config = AppConfig {
                 default_port: port,
                 data_directory: data_dir.clone(),
-                download_directory: data_dir.join("downloads"),
+                // Commands that run in other directories show where files are
+                download_directory: std::path::absolute(download_dir)?,
                 ..AppConfig::default()
             };
             if local_only {
@@ -250,11 +273,21 @@ async fn run(cli: Cli) -> DomainResult<()> {
             info!("Using data directory: {}", data_dir.display());
 
             let event_publisher = Arc::new(InMemoryEventPublisher::new());
-            let _node = Node::start(app_service.config.clone(), event_publisher, dir).await?;
+            let policy = AcceptPolicy {
+                everyone: accept_all,
+                peers: accept_from.into_iter().collect(),
+                ask: console::can_ask(),
+            };
+            let ask = policy.ask;
+            let config = app_service.config.clone();
+            let node = Node::start(config, event_publisher, dir, policy).await?;
             info!("Node started on port {}", port);
 
             // Returning, rather than being killed, flushes the log file
-            tokio::signal::ctrl_c().await?;
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result?,
+                () = console::ask_about_files(node.transfers()), if ask => {}
+            }
             info!("Shutting down");
         }
         Commands::Status => {
@@ -264,27 +297,22 @@ async fn run(cli: Cli) -> DomainResult<()> {
                 println!("Address: {address}");
             }
         }
-        Commands::Send { file, peer } => {
-            if !file.exists() {
-                error!("File does not exist: {:?}", file);
-                return Err("File not found".into());
-            }
-
-            // Parse peer ID using new modular structure
-            let peer_id = PeerId::from_string(peer);
-
-            info!("File transfer functionality will be implemented with new modular architecture");
-            info!("Target peer: {}", peer_id.as_str());
-            info!("File: {:?}", file);
-
-            let file_hash = crypto::compute_file_hash(&file)
-                .await
-                .map_err(|e| format!("Failed to compute file hash: {}", e))?;
-            info!("File hash: {}", file_hash);
-
-            println!(
-                "File transfer command prepared (implementation pending with new architecture)."
-            );
+        Commands::Send { file, to } => send_file(&data_dir, &file, to).await?,
+        Commands::Transfers => {
+            let transfers = control::transfers(&data_dir).await?;
+            console::print_transfers(&transfers);
+        }
+        Commands::Accept { id } => {
+            control::answer_offer(&data_dir, id, true).await?;
+            println!("Accepted transfer {id}");
+        }
+        Commands::Refuse { id } => {
+            control::answer_offer(&data_dir, id, false).await?;
+            println!("Refused transfer {id}");
+        }
+        Commands::Cancel { id } => {
+            control::cancel_transfer(&data_dir, id).await?;
+            println!("Cancelled transfer {id}");
         }
         Commands::Connect { peer } => {
             let peer_id = control::connect(&data_dir, peer).await?;
@@ -292,7 +320,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
         }
         Commands::Peers { all } => {
             let peers = control::peers(&data_dir).await?;
-            print_peers(&peers, all);
+            console::print_peers(&peers, all);
         }
         Commands::Discover {
             duration_secs,
@@ -333,12 +361,6 @@ async fn run(cli: Cli) -> DomainResult<()> {
                     }
                     NetworkEvent::GossipMessage { from, topic, .. } => {
                         println!("Gossip message from {} on topic {}", from, topic);
-                    }
-                    NetworkEvent::FileTransferRequest { from, .. } => {
-                        println!("File transfer request from {}", from);
-                    }
-                    NetworkEvent::FileTransferResponse { from, .. } => {
-                        println!("File transfer response from {}", from);
                     }
                 }
             }

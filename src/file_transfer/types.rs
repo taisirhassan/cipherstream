@@ -1,67 +1,103 @@
+//! The messages that nodes exchange to transfer a file.
+//!
+//! The sender offers a file. That request is answered only once the receiver has
+//! the file or does not want it, so the connection stays open until then. In the
+//! meantime the receiver requests the data, in chunks that it can verify.
+
+use super::codec::Message;
 use serde::{Deserialize, Serialize};
 
-/// Protocol request types for file transfer operations
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ProtocolRequest {
-    /// Initial handshake request to start a file transfer
-    HandshakeRequest {
-        filename: String,
-        filesize: u64,
-        transfer_id: String,
-    },
-    /// File chunk data
-    FileChunk {
-        transfer_id: String,
-        chunk_index: u64,
-        total_chunks: u64,
-        #[serde(with = "serde_bytes")]
-        data: Vec<u8>,
-        is_last: bool,
-    },
-    /// Cancel an ongoing transfer
-    CancelTransfer { transfer_id: String },
-}
+pub const OFFER_PROTOCOL: &str = "/cipherstream/offer/1.0.0";
+pub const DATA_PROTOCOL: &str = "/cipherstream/data/1.0.0";
 
-impl ProtocolRequest {
-    /// The transfer this request belongs to
-    pub fn transfer_id(&self) -> &str {
-        match self {
-            Self::HandshakeRequest { transfer_id, .. }
-            | Self::FileChunk { transfer_id, .. }
-            | Self::CancelTransfer { transfer_id } => transfer_id,
-        }
+/// Files are transferred and verified in pieces of this size
+pub const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Limits the memory taken up by the chunk hashes of a file, to 32 MiB
+pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// The most that a message without file data may take up
+const MAX_CONTROL_SIZE: usize = 4 * 1024;
+
+/// Identifies the contents of a file, whatever its name is
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContentId(pub(super) [u8; 32]);
+
+impl ContentId {
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// Whether this is what [`Self::to_hex`] returns for some file
+    pub(super) fn is_hex(text: &str) -> bool {
+        hex::decode_to_slice(text, &mut [0; 32]).is_ok() && !text.contains(char::is_uppercase)
     }
 }
 
-/// Protocol response types for file transfer operations
+/// Chosen at random by the sender
+pub type OfferId = u128;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ProtocolResponse {
-    /// Response to handshake request
-    HandshakeResponse {
-        accepted: bool,
-        reason: Option<String>,
-        transfer_id: Option<String>,
-    },
-    /// Response to file chunk
-    ChunkResponse {
-        transfer_id: String,
-        chunk_index: u64,
-        success: bool,
-        error: Option<String>,
-    },
-    /// Transfer completion notification
-    TransferComplete {
-        transfer_id: String,
-        success: bool,
-        error: Option<String>,
-    },
+pub struct Offer {
+    /// Stays the same when the file is offered again because the connection was
+    /// lost, so that the receiver knows what it has decided or done already
+    pub id: OfferId,
+    pub file: ContentId,
+    pub name: String,
+    pub size: u64,
 }
 
-/// File metadata used in protocol messages
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileMetadata {
-    pub filename: String,
-    pub size: u64,
-    pub checksum: String,
-    pub encrypted: bool,
+pub enum OfferReply {
+    /// The receiver has the whole file, and has verified it
+    Received,
+    /// The receiver does not want the file or cannot store it, for this reason
+    Refused(String),
+    /// The receiver could not get all of the data. It continues where it stopped
+    /// when the file is offered again.
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DataRequest {
+    /// The hashes of the chunks of a file, of which each page holds as many as
+    /// fit in a chunk
+    Hashes { file: ContentId, page: u32 },
+    Chunk {
+        file: ContentId,
+        index: u32,
+        /// How many bytes the receiver has so far, to show to the sender
+        received: u64,
+    },
+    /// The sender has cancelled an offer. That would not get through as part of
+    /// the other protocol while there are as many offers as it allows.
+    Withdraw(OfferId),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DataReply {
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The file is not offered to this peer, at least not now: the sender may
+    /// have been restarted. If it was cancelled, the offer is withdrawn as well.
+    NotOffered,
+    /// There is no such data, or it cannot be read
+    Refused(String),
+    /// The offer is forgotten, if there was one
+    Withdrawn,
+}
+
+impl Message for Offer {
+    const MAX_SIZE: usize = MAX_CONTROL_SIZE;
+}
+
+impl Message for OfferReply {
+    const MAX_SIZE: usize = MAX_CONTROL_SIZE;
+}
+
+impl Message for DataRequest {
+    const MAX_SIZE: usize = MAX_CONTROL_SIZE;
+}
+
+impl Message for DataReply {
+    const MAX_SIZE: usize = CHUNK_SIZE + MAX_CONTROL_SIZE;
 }
