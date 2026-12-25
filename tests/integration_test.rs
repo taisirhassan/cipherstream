@@ -132,10 +132,21 @@ fn commands_use_the_running_node() {
     };
     let connected = run(first, &["connect", &address]).unwrap();
     assert_eq!(connected.trim(), format!("Connected to {other_id}"));
-    // The other end can take a moment longer to consider the connection open
-    other.wait_for(&format!("Connected to peer: {id}"));
-    let peers = run(second, &["peers", "--all"]).unwrap();
-    assert!(peers.contains(&id), "{peers}");
+    // The other end can take a moment longer to consider the connection open. Its
+    // log does not help, as the nodes may have found each other before this.
+    let connected = |peers: &str| {
+        let mut lines = peers.lines();
+        lines.any(|line| line.starts_with(&id) && line.contains(" connected "))
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let peers = run(second, &["peers", "--all"]).unwrap();
+        if connected(&peers) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not connected: {peers}");
+        sleep(Duration::from_millis(50));
+    }
 
     // Restarting does not change who we are
     drop(node);
