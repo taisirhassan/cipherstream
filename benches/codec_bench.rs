@@ -1,40 +1,35 @@
-use cipherstream::file_transfer::{FileTransferCodec, FileTransferProtocol, ProtocolRequest};
-use criterion::{Criterion, criterion_group, criterion_main};
-use futures::io::Cursor;
-use libp2p::request_response::Codec;
+use cipherstream::file_transfer::{
+    DataReply, DataRequest, MessageCodec,
+    types::{CHUNK_SIZE, DATA_PROTOCOL},
+};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use futures::{executor::block_on, io::Cursor};
+use libp2p::{StreamProtocol, request_response::Codec};
 use std::hint::black_box;
 
-fn bench_codec_request_roundtrip(c: &mut Criterion) {
-    let protocol = FileTransferProtocol::new();
-    let mut codec = FileTransferCodec;
-    let request = ProtocolRequest::FileChunk {
-        transfer_id: "bench".to_string(),
-        chunk_index: 1,
-        total_chunks: 10,
-        data: vec![0x55; 1024 * 64],
-        is_last: false,
-    };
+fn bench_chunk_roundtrip(c: &mut Criterion) {
+    let protocol = StreamProtocol::new(DATA_PROTOCOL);
+    let mut codec = MessageCodec::<DataRequest, DataReply>::default();
+    let reply = DataReply::Data(vec![0x55; CHUNK_SIZE]);
 
-    c.bench_function("codec_request_roundtrip_64KB", |b| {
+    let mut group = c.benchmark_group("codec");
+    group.throughput(Throughput::Bytes(CHUNK_SIZE as u64));
+    group.bench_function("chunk_roundtrip", |b| {
         b.iter(|| {
-            let mut buf = Vec::new();
-            // write phase
-            futures::executor::block_on(async {
-                let mut w = Cursor::new(&mut buf);
+            block_on(async {
+                let mut io = Cursor::new(Vec::new());
+                let reply = reply.clone();
                 codec
-                    .write_request(&protocol, &mut w, request.clone())
+                    .write_response(&protocol, &mut io, reply)
                     .await
                     .unwrap();
-            });
-            // read phase
-            futures::executor::block_on(async {
-                let mut r = Cursor::new(&buf[..]);
-                let _decoded = codec.read_request(&protocol, &mut r).await.unwrap();
-                black_box(())
+                io.set_position(0);
+                black_box(codec.read_response(&protocol, &mut io).await.unwrap());
             });
         })
     });
+    group.finish();
 }
 
-criterion_group!(benches, bench_codec_request_roundtrip);
+criterion_group!(benches, bench_chunk_roundtrip);
 criterion_main!(benches);

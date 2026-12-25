@@ -1,8 +1,9 @@
-pub mod request_handler;
+pub mod codec;
+pub mod files;
+mod history;
+pub mod service;
 pub mod types;
 
-// Re-exports for easier access from crate::file_transfer::{...}
-pub use request_handler::{FileTransferCodec, FileTransferProtocol};
-pub use types::{FileMetadata, ProtocolRequest, ProtocolResponse};
-
-// Avoid wildcard re-exports to keep the public API explicit and lints clean
+pub use codec::MessageCodec;
+pub use service::{AcceptPolicy, Direction, Transfer, TransferState, Transfers};
+pub use types::{ContentId, DataReply, DataRequest, Offer, OfferId, OfferReply};

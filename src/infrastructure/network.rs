@@ -3,17 +3,20 @@ use crate::core::{
     traits::{DomainResult, EventPublisher, NetworkService},
 };
 use crate::file_transfer::{
-    FileTransferCodec, FileTransferProtocol, ProtocolRequest, ProtocolResponse,
+    DataReply, DataRequest, MessageCodec, Offer, OfferReply,
+    service::{CHUNKS_AT_ONCE, MAX_DOWNLOADS_PER_PEER, MAX_OFFERS},
+    types::{DATA_PROTOCOL, OFFER_PROTOCOL},
 };
 use crate::infrastructure::{config::AppConfig, data_dir::DataDir};
 use async_trait::async_trait;
 use futures::stream::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, Swarm, SwarmBuilder, TransportError,
+    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, TransportError,
     connection_limits::{self, ConnectionLimits},
     gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
-    noise, request_response,
+    noise, ping,
+    request_response::{self, OutboundFailure, OutboundRequestId, ResponseChannel},
     swarm::{
         ConnectionId, NetworkBehaviour, SwarmEvent,
         behaviour::toggle::Toggle,
@@ -43,14 +46,19 @@ mod behaviour {
         pub limits: connection_limits::Behaviour,
         pub gossipsub: gossipsub::Behaviour,
         pub identify: identify::Behaviour,
-        pub request_response: request_response::Behaviour<FileTransferCodec>,
-        pub mdns: mdns::tokio::Behaviour,
+        /// Closes connections to peers that went away without saying so
+        pub ping: ping::Behaviour,
+        pub offers: Requests<Offer, OfferReply>,
+        pub data: Requests<DataRequest, DataReply>,
+        /// Off when `local_discovery` is not configured
+        pub mdns: Toggle<mdns::tokio::Behaviour>,
         /// Off when no bootstrap peers are configured
         pub kademlia: Toggle<Kademlia>,
     }
 }
 
 type Kademlia = kad::Behaviour<kad::store::MemoryStore>;
+type Requests<Request, Response> = request_response::Behaviour<MessageCodec<Request, Response>>;
 
 /// Tells peers that we run CipherStream
 const PROTOCOL_VERSION: &str = "/cipherstream/1.0.0";
@@ -62,9 +70,24 @@ const EVENT_BUFFER: usize = 1024;
 /// Two peers that dial each other at the same time end up with two connections
 const MAX_CONNECTIONS_PER_PEER: u32 = 2;
 
-/// File transfer requests in progress per connection. Each one can hold a file
-/// chunk of 2 MiB in memory.
-const MAX_STREAMS_PER_CONNECTION: usize = 4;
+/// File offers that are unanswered or being transferred, per connection. There
+/// are some in both directions, and those that were cancelled take a moment to
+/// be answered.
+const MAX_OFFER_STREAMS: usize = 4 * MAX_OFFERS;
+
+/// An offer is only answered at the end of the transfer. It fails earlier if the
+/// connection does.
+const OFFER_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Requests for data in progress per connection, each of which can hold a file
+/// chunk in memory. This has to suffice for the downloads in both directions,
+/// and for cancelling as many offers as there can be.
+const MAX_DATA_STREAMS: usize = 2 * (MAX_DOWNLOADS_PER_PEER * CHUNKS_AT_ONCE + MAX_OFFERS);
+
+const DATA_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Requests from other peers that wait to be handled. More are dropped.
+const REQUEST_BUFFER: usize = 256;
 
 /// Addresses kept per peer in the Kademlia routing table
 const MAX_ADDRESSES_PER_PEER: usize = 8;
@@ -78,20 +101,32 @@ pub enum NetworkEvent {
     PeerDiscovered(PeerId),
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),
-    FileTransferRequest {
-        from: PeerId,
-        request: ProtocolRequest,
-    },
-    FileTransferResponse {
-        from: PeerId,
-        response: ProtocolResponse,
-    },
     GossipMessage {
         from: PeerId,
         topic: String,
         data: Vec<u8>,
     },
 }
+
+/// A request from another peer. Dropping the channel tells that peer that there
+/// will be no answer.
+#[derive(Debug)]
+pub enum IncomingRequest {
+    Offer(PeerId, Offer, ResponseChannel<OfferReply>),
+    Data(PeerId, DataRequest, ResponseChannel<DataReply>),
+}
+
+/// Why a request to another peer has no answer
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error("the peer does not run a compatible version of CipherStream")]
+    Unsupported,
+    /// Trying again later may help
+    #[error("{0}")]
+    Lost(String),
+}
+
+type Outcome<T> = oneshot::Sender<Result<T, RequestError>>;
 
 /// Where the outcome of a command goes. The caller may have stopped waiting, in
 /// which case nobody needs it.
@@ -105,7 +140,10 @@ enum NetworkCommand {
     Connect(Multiaddr, Reply<PeerId>),
     ListPeers(Reply<Vec<PeerStatus>>),
     ListAddresses(Reply<Vec<Multiaddr>>),
-    SendFileRequest(PeerId, ProtocolRequest, Reply<()>),
+    Offer(PeerId, Offer, Outcome<OfferReply>),
+    ReplyToOffer(ResponseChannel<OfferReply>, OfferReply),
+    RequestData(PeerId, DataRequest, Outcome<DataReply>),
+    ReplyWithData(ResponseChannel<DataReply>, DataReply),
     SubscribeTopic(String, Reply<()>),
     PublishMessage {
         topic: String,
@@ -147,6 +185,7 @@ pub struct NodeStatus {
 pub struct LibP2pNetworkService {
     command_tx: mpsc::UnboundedSender<NetworkCommand>,
     event_rx: Mutex<broadcast::Receiver<NetworkEvent>>,
+    request_rx: std::sync::Mutex<Option<mpsc::Receiver<IncomingRequest>>>,
     local_peer_id: PeerId,
 }
 
@@ -199,19 +238,26 @@ impl LibP2pNetworkService {
         ));
 
         // Configure request-response for file transfers
-        let protocols = [(
-            FileTransferProtocol::new(),
-            request_response::ProtocolSupport::Full,
-        )];
-        let request_response = request_response::Behaviour::with_codec(
-            FileTransferCodec,
-            protocols,
+        let full = request_response::ProtocolSupport::Full;
+        let offers = Requests::new(
+            [(StreamProtocol::new(OFFER_PROTOCOL), full.clone())],
             request_response::Config::default()
-                .with_max_concurrent_streams(MAX_STREAMS_PER_CONNECTION),
+                .with_request_timeout(OFFER_TIMEOUT)
+                .with_max_concurrent_streams(MAX_OFFER_STREAMS),
+        );
+        let data = Requests::new(
+            [(StreamProtocol::new(DATA_PROTOCOL), full)],
+            request_response::Config::default()
+                .with_request_timeout(DATA_TIMEOUT)
+                .with_max_concurrent_streams(MAX_DATA_STREAMS),
         );
 
         // Configure mDNS for local peer discovery
-        let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)
+        let mdns = config
+            .network
+            .local_discovery
+            .then(|| mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id))
+            .transpose()
             .map_err(|e| format!("Failed to create mDNS: {}", e))?;
 
         // Configure Kademlia DHT for global peer routing. Without bootstrap peers
@@ -242,8 +288,10 @@ impl LibP2pNetworkService {
             limits: limit_connections(config.network.max_connections),
             gossipsub,
             identify,
-            request_response,
-            mdns,
+            ping: ping::Behaviour::default(),
+            offers,
+            data,
+            mdns: mdns.into(),
             kademlia: kademlia.into(),
         };
 
@@ -267,11 +315,15 @@ impl LibP2pNetworkService {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = broadcast::channel(EVENT_BUFFER);
         let (domain_event_tx, domain_event_rx) = mpsc::channel(EVENT_BUFFER);
+        let (request_tx, request_rx) = mpsc::channel(REQUEST_BUFFER);
 
         let task = SwarmTask {
             swarm,
             event_tx,
             domain_event_tx,
+            request_tx,
+            offers: HashMap::new(),
+            data_requests: HashMap::new(),
             bootstrapped: !dht_enabled,
             connections: HashMap::new(),
             local_peers: HashMap::new(),
@@ -286,6 +338,7 @@ impl LibP2pNetworkService {
         Ok(Self {
             command_tx,
             event_rx: Mutex::new(event_rx),
+            request_rx: std::sync::Mutex::new(Some(request_rx)),
             local_peer_id,
         })
     }
@@ -311,14 +364,48 @@ impl LibP2pNetworkService {
         self.run(|reply| NetworkCommand::Connect(addr, reply)).await
     }
 
-    /// Send a file transfer request
-    pub async fn send_file_request(
+    /// Offer a file to a peer. That is answered once the transfer has ended.
+    pub async fn offer(&self, peer_id: PeerId, offer: Offer) -> Result<OfferReply, RequestError> {
+        self.request(|outcome| NetworkCommand::Offer(peer_id, offer, outcome))
+            .await
+    }
+
+    /// Get data of a file that a peer has offered, or withdraw our own offer
+    pub async fn request_data(
         &self,
         peer_id: PeerId,
-        request: ProtocolRequest,
-    ) -> DomainResult<()> {
-        self.run(|reply| NetworkCommand::SendFileRequest(peer_id, request, reply))
+        request: DataRequest,
+    ) -> Result<DataReply, RequestError> {
+        self.request(|outcome| NetworkCommand::RequestData(peer_id, request, outcome))
             .await
+    }
+
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(Outcome<T>) -> NetworkCommand,
+    ) -> Result<T, RequestError> {
+        let (outcome, result) = oneshot::channel();
+        let _ = self.command_tx.send(command(outcome));
+        let stopped = |_| RequestError::Lost("Network task stopped".into());
+        result.await.map_err(stopped)?
+    }
+
+    /// The requests that other peers make. Only the first caller gets these, and
+    /// until then they are kept waiting.
+    pub fn take_requests(&self) -> Option<mpsc::Receiver<IncomingRequest>> {
+        self.request_rx.lock().unwrap().take()
+    }
+
+    /// Answer an offer from [`Self::take_requests`]
+    pub fn reply_to_offer(&self, channel: ResponseChannel<OfferReply>, reply: OfferReply) {
+        let command = NetworkCommand::ReplyToOffer(channel, reply);
+        let _ = self.command_tx.send(command);
+    }
+
+    /// Answer a request for data from [`Self::take_requests`]
+    pub fn reply_with_data(&self, channel: ResponseChannel<DataReply>, reply: DataReply) {
+        let command = NetworkCommand::ReplyWithData(channel, reply);
+        let _ = self.command_tx.send(command);
     }
 
     /// Subscribe to a gossipsub topic
@@ -423,6 +510,10 @@ struct SwarmTask {
     swarm: Swarm<CipherStreamBehaviour>,
     event_tx: broadcast::Sender<NetworkEvent>,
     domain_event_tx: mpsc::Sender<DomainEvent>,
+    request_tx: mpsc::Sender<IncomingRequest>,
+    /// Callers waiting for an answer from another peer
+    offers: HashMap<OutboundRequestId, Outcome<OfferReply>>,
+    data_requests: HashMap<OutboundRequestId, Outcome<DataReply>>,
     /// Whether joining the DHT has been started, or is not wanted
     bootstrapped: bool,
     /// The open connections, with the address if it was us who connected
@@ -467,11 +558,24 @@ impl SwarmTask {
             NetworkCommand::ListAddresses(reply) => {
                 let _ = reply.send(Ok(self.swarm.listeners().cloned().collect()));
             }
-            NetworkCommand::SendFileRequest(peer_id, request, reply) => {
-                let behaviour = self.swarm.behaviour_mut();
-                behaviour.request_response.send_request(&peer_id, request);
-                info!("Sent file transfer request to {}", peer_id);
-                let _ = reply.send(Ok(()));
+            NetworkCommand::Offer(peer_id, offer, outcome) => {
+                let offers = &mut self.swarm.behaviour_mut().offers;
+                let id = offers.send_request(&peer_id, offer);
+                self.offers.insert(id, outcome);
+            }
+            NetworkCommand::RequestData(peer_id, request, outcome) => {
+                let data = &mut self.swarm.behaviour_mut().data;
+                let id = data.send_request(&peer_id, request);
+                self.data_requests.insert(id, outcome);
+            }
+            // These fail if the peer went away before it was answered
+            NetworkCommand::ReplyToOffer(channel, reply) => {
+                let offers = &mut self.swarm.behaviour_mut().offers;
+                let _ = offers.send_response(channel, reply);
+            }
+            NetworkCommand::ReplyWithData(channel, reply) => {
+                let data = &mut self.swarm.behaviour_mut().data;
+                let _ = data.send_response(channel, reply);
             }
             NetworkCommand::SubscribeTopic(topic, reply) => {
                 let _ = reply.send(self.subscribe(topic));
@@ -736,9 +840,23 @@ impl SwarmTask {
                 }
             }
             SwarmEvent::Behaviour(event) => match event {
-                CipherStreamBehaviourEvent::RequestResponse(event) => {
-                    self.handle_request_response_event(event)
+                CipherStreamBehaviourEvent::Offers(event) => {
+                    handle_request_event(
+                        event,
+                        &mut self.offers,
+                        &self.request_tx,
+                        IncomingRequest::Offer,
+                    );
                 }
+                CipherStreamBehaviourEvent::Data(event) => {
+                    handle_request_event(
+                        event,
+                        &mut self.data_requests,
+                        &self.request_tx,
+                        IncomingRequest::Data,
+                    );
+                }
+                CipherStreamBehaviourEvent::Ping(event) => self.handle_ping_event(event),
                 CipherStreamBehaviourEvent::Gossipsub(event) => self.handle_gossipsub_event(event),
                 CipherStreamBehaviourEvent::Identify(event) => self.handle_identify_event(event),
                 CipherStreamBehaviourEvent::Mdns(event) => self.handle_mdns_event(event),
@@ -748,54 +866,14 @@ impl SwarmTask {
         }
     }
 
-    /// Handle request-response events (file transfers)
-    fn handle_request_response_event(
-        &mut self,
-        event: request_response::Event<ProtocolRequest, ProtocolResponse>,
-    ) {
-        match event {
-            request_response::Event::Message { peer, message, .. } => match message {
-                request_response::Message::Request {
-                    request, channel, ..
-                } => {
-                    info!("Received file transfer request from {}", peer);
-                    // Receiving files is not implemented. Say so, rather than
-                    // leaving the sender to run into a timeout.
-                    let refusal = refuse(&request, "receiving files is not supported yet");
-                    if self
-                        .swarm
-                        .behaviour_mut()
-                        .request_response
-                        .send_response(channel, refusal)
-                        .is_err()
-                    {
-                        debug!("{} went away before it could be answered", peer);
-                    }
-                    // No transfer is ever accepted, so chunks are unsolicited.
-                    // Buffering them would let a peer fill up our memory.
-                    if !matches!(request, ProtocolRequest::FileChunk { .. }) {
-                        self.emit(NetworkEvent::FileTransferRequest {
-                            from: peer,
-                            request,
-                        });
-                    }
-                }
-                request_response::Message::Response { response, .. } => {
-                    info!("Received file transfer response from {}", peer);
-                    self.emit(NetworkEvent::FileTransferResponse {
-                        from: peer,
-                        response,
-                    });
-                }
-            },
-            request_response::Event::OutboundFailure { peer, error, .. } => {
-                warn!("Outbound failure to {}: {}", peer, error);
-            }
-            request_response::Event::InboundFailure { peer, error, .. } => {
-                warn!("Inbound failure from {}: {}", peer, error);
-            }
-            request_response::Event::ResponseSent { .. } => {
-                debug!("Response sent");
+    /// Handle ping events by closing connections that no longer work. Otherwise
+    /// requests on them would wait for an answer that never comes.
+    fn handle_ping_event(&mut self, event: ping::Event) {
+        match event.result {
+            Ok(_) | Err(ping::Failure::Unsupported) => {}
+            Err(e) => {
+                debug!("Closing connection to {}: {}", event.peer, e);
+                self.swarm.close_connection(event.connection);
             }
         }
     }
@@ -1086,32 +1164,53 @@ fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
     }
 }
 
-/// The response that turns down `request`
-fn refuse(request: &ProtocolRequest, reason: &str) -> ProtocolResponse {
-    let reason = Some(reason.to_string());
-    match request {
-        ProtocolRequest::HandshakeRequest { transfer_id, .. } => {
-            ProtocolResponse::HandshakeResponse {
-                accepted: false,
-                reason,
-                transfer_id: Some(transfer_id.clone()),
+/// Pass on requests to whoever handles them, and answers to whoever waits for them
+fn handle_request_event<Request, Response>(
+    event: request_response::Event<Request, Response>,
+    waiting: &mut HashMap<OutboundRequestId, Outcome<Response>>,
+    request_tx: &mpsc::Sender<IncomingRequest>,
+    incoming: fn(PeerId, Request, ResponseChannel<Response>) -> IncomingRequest,
+) {
+    use request_response::{Event, Message};
+    match event {
+        Event::Message { peer, message, .. } => match message {
+            Message::Request {
+                request, channel, ..
+            } => {
+                if request_tx
+                    .try_send(incoming(peer, request, channel))
+                    .is_err()
+                {
+                    debug!("Dropped a request from {}", peer);
+                }
+            }
+            Message::Response {
+                request_id,
+                response,
+            } => {
+                if let Some(outcome) = waiting.remove(&request_id) {
+                    let _ = outcome.send(Ok(response));
+                }
+            }
+        },
+        Event::OutboundFailure {
+            peer,
+            request_id,
+            error,
+            ..
+        } => {
+            debug!("Request to {} failed: {}", peer, error);
+            if let Some(outcome) = waiting.remove(&request_id) {
+                let _ = outcome.send(Err(match error {
+                    OutboundFailure::UnsupportedProtocols => RequestError::Unsupported,
+                    e => RequestError::Lost(e.to_string()),
+                }));
             }
         }
-        ProtocolRequest::FileChunk {
-            transfer_id,
-            chunk_index,
-            ..
-        } => ProtocolResponse::ChunkResponse {
-            transfer_id: transfer_id.clone(),
-            chunk_index: *chunk_index,
-            success: false,
-            error: reason,
-        },
-        ProtocolRequest::CancelTransfer { transfer_id } => ProtocolResponse::TransferComplete {
-            transfer_id: transfer_id.clone(),
-            success: false,
-            error: reason,
-        },
+        Event::InboundFailure { peer, error, .. } => {
+            debug!("Request from {} failed: {}", peer, error);
+        }
+        Event::ResponseSent { .. } => {}
     }
 }
 
@@ -1146,6 +1245,7 @@ impl NetworkService for LibP2pNetworkService {
 mod tests {
     use super::*;
     use crate::core::traits::EventHandler;
+    use crate::file_transfer::files::ChunkHashes;
     use crate::infrastructure::events::InMemoryEventPublisher;
     use libp2p::{
         core::{ConnectedPoint, Endpoint, transport::PortUse},
@@ -1154,10 +1254,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
 
-    /// A node that stays off the public DHT
+    /// A node that does not look for others, such as those of other tests
     async fn offline_node_with(publisher: InMemoryEventPublisher) -> LibP2pNetworkService {
         let mut config = AppConfig::default();
         config.network.bootstrap_peers.clear();
+        config.network.local_discovery = false;
         LibP2pNetworkService::new(Arc::new(config), Arc::new(publisher))
             .await
             .unwrap()
@@ -1454,31 +1555,32 @@ mod tests {
         })
         .await;
 
-        let request = ProtocolRequest::HandshakeRequest {
-            filename: "a.txt".into(),
-            filesize: 1,
-            transfer_id: "t1".into(),
+        let mut requests = receiver.take_requests().unwrap();
+        assert!(receiver.take_requests().is_none());
+        let offer = Offer {
+            id: 1,
+            file: ChunkHashes::from_pages(0, &[]).unwrap().id(),
+            name: "a.txt".into(),
+            size: 0,
         };
-        sender
-            .send_file_request(receiver.local_peer_id(), request)
-            .await
-            .unwrap();
-        wait_until("the request is refused", async || {
-            let events = sender.collect_events_for(Duration::from_millis(100)).await;
-            events.iter().any(|event| {
-                matches!(
-                    event,
-                    NetworkEvent::FileTransferResponse {
-                        response: ProtocolResponse::HandshakeResponse {
-                            accepted: false,
-                            ..
-                        },
-                        ..
-                    }
-                )
-            })
-        })
-        .await;
+        for reply in [Some(OfferReply::Received), None] {
+            let answer = async {
+                let Some(IncomingRequest::Offer(peer, request, channel)) = requests.recv().await
+                else {
+                    panic!("not an offer");
+                };
+                assert_eq!(peer, sender.local_peer_id());
+                assert_eq!(request, offer);
+                if let Some(reply) = reply.clone() {
+                    receiver.reply_to_offer(channel, reply);
+                }
+            };
+            let (outcome, ()) = tokio::join!(sender.offer(connected, offer.clone()), answer);
+            match reply {
+                Some(reply) => assert_eq!(outcome.unwrap(), reply),
+                None => assert!(matches!(outcome, Err(RequestError::Lost(_)))),
+            }
+        }
 
         // Dropping the service has to stop its swarm and close the connections
         let sender_id = sender.local_peer_id().to_string();
@@ -1558,6 +1660,7 @@ mod tests {
         let service = LibP2pNetworkService {
             command_tx: mpsc::unbounded_channel().0,
             event_rx: Mutex::new(event_rx),
+            request_rx: Default::default(),
             local_peer_id: PeerId::random(),
         };
         let peers: Vec<_> = (0..EVENT_BUFFER + 10).map(|_| PeerId::random()).collect();

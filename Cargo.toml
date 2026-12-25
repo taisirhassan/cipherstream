@@ -12,6 +12,7 @@ libp2p = { version = "0.57", features = [
     "mdns",
     "kad",
     "identify",
+    "ping",
     "noise",
     "tcp",
     "yamux",
@@ -57,8 +58,12 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1.30", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async"] }
+tokio = { version = "1.55", features = ["test-util"] }
 
 [[bench]]
 name = "codec_bench"
@@ -66,8 +71,4 @@ harness = false
 
 [[bench]]
 name = "hash_bench"
-harness = false
-
-[[bench]]
-name = "request_response_bench"
 harness = false
