@@ -61,6 +61,8 @@ impl DataDir {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let key = Keypair::generate_ed25519();
                 self.temporary_file(&key.to_protobuf_encoding()?)
+                    // This is the only file that must not get lost
+                    .and_then(|file| file.as_file().sync_all().map(|()| file))
                     // Unlike `persist`, this fails if there is a file after all
                     .and_then(|file| Ok(file.persist_noclobber(&path)?))
                     .map_err(|e| failed(&e))?;
@@ -72,7 +74,8 @@ impl DataDir {
     }
 
     /// Write a file that only the current user can read. It either has the old
-    /// or the new contents, even if this is interrupted.
+    /// or the new contents, even if this is interrupted. It can still get damaged
+    /// if the power fails.
     pub(crate) fn write_private(&self, name: &str, contents: &[u8]) -> io::Result<()> {
         self.temporary_file(contents)?
             .persist(self.path.join(name))?;
@@ -83,7 +86,6 @@ impl DataDir {
     fn temporary_file(&self, contents: &[u8]) -> io::Result<NamedTempFile> {
         let mut file = NamedTempFile::new_in(&self.path)?;
         file.write_all(contents)?;
-        file.as_file().sync_all()?;
         Ok(file)
     }
 }

@@ -57,27 +57,6 @@ pub trait FileService: Send + Sync {
     async fn write_file_chunk(&self, path: &str, offset: u64, data: &[u8]) -> DomainResult<()>;
 }
 
-/// Service trait for transfer operations
-#[async_trait]
-pub trait TransferService: Send + Sync {
-    async fn initiate_transfer(&self, file_path: &str, receiver: PeerId) -> DomainResult<Transfer>;
-    async fn accept_transfer(&self, transfer_id: &TransferId) -> DomainResult<()>;
-    async fn reject_transfer(&self, transfer_id: &TransferId, reason: &str) -> DomainResult<()>;
-    async fn cancel_transfer(&self, transfer_id: &TransferId) -> DomainResult<()>;
-    async fn send_chunk(&self, transfer_id: &TransferId, chunk: Chunk) -> DomainResult<()>;
-    async fn receive_chunk(&self, transfer_id: &TransferId, chunk: Chunk) -> DomainResult<()>;
-    async fn complete_transfer(&self, transfer_id: &TransferId) -> DomainResult<()>;
-}
-
-/// Service trait for peer discovery and management
-#[async_trait]
-pub trait PeerService: Send + Sync {
-    async fn discover_peers(&self) -> DomainResult<Vec<Peer>>;
-    async fn connect_to_peer(&self, peer_id: &PeerId) -> DomainResult<()>;
-    async fn disconnect_from_peer(&self, peer_id: &PeerId) -> DomainResult<()>;
-    async fn get_peer_addresses(&self, peer_id: &PeerId) -> DomainResult<Vec<String>>;
-}
-
 /// Service trait for network operations
 #[async_trait]
 pub trait NetworkService: Send + Sync {
@@ -104,6 +83,4 @@ pub trait Configuration: Send + Sync {
     fn get_data_directory(&self) -> &Path;
     fn get_download_directory(&self) -> &Path;
     fn get_default_port(&self) -> u16;
-    fn get_max_concurrent_transfers(&self) -> usize;
-    fn get_chunk_size(&self) -> usize;
 }

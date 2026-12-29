@@ -4,17 +4,18 @@ Cipherstreams is a secure P2P file sharing application built with Rust and **lib
 
 ## Project Status
 
-**Work in progress: sending and receiving files is not implemented yet.** The `send` command is a placeholder, and nodes refuse incoming file transfer requests.
+**Work in progress.** Nodes can [send and receive individual files](#send-and-receive-files)
+and resume interrupted transfers. Each download has one sender.
 
 Working today:
 
 - mDNS Discovery: Automatic local network peer discovery and connection
 - Kademlia DHT: Global peer routing and distributed hash table connectivity
 - Gossipsub Messaging: Topic-based publish-subscribe communication
-- Request-Response: Wire protocol and codec for file transfers (not yet wired to the CLI)
+- Request-Response: File offers and requests for missing chunks
 - Identify Protocol: Peer identification and capability discovery
 - Secure Transport: TCP + Noise encryption + Yamux multiplexing
-- Crypto library: AES-256-GCM, Ed25519 and SHA-256 helpers (not yet applied to transfers)
+- File integrity: Both peers verify each chunk with SHA-256
 
 `start` saves the node's private key in `<data-dir>/identity.key`.
 Restart with the same directory to keep the same peer ID.
@@ -27,21 +28,25 @@ Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**,
 - **Multi-layer Discovery**: 
 - Local Discovery via mDNS (same WiFi/LAN)
 - Global Discovery via Kademlia DHT (internet-wide)
-- **Production-grade Protocols**: All 5 core libp2p protocols integrated and operational
+- **Ping**: Detect lost connections during transfers
 - **Bootstrap Integration**: Automatic connection to IPFS bootstrap nodes for global DHT participation
 
 ###  **Enterprise-Grade Security**
 - **Secure Transport**: Noise protocol for connection-level encryption
 - **Identity Verification**: Cryptographic peer identity validation
-- **File Encryption**: AES-256-GCM via the `ring` crate, as a library function that transfers do not use yet
-- **Digital Signatures**: Ed25519, likewise a library function for now
+- **Library helpers**: AES-256-GCM encryption and Ed25519 signatures are
+  available separately. Transfers use Noise without an additional layer
+  of file encryption.
 
-### Optimized File Transfer
-Planned, see [Project Status](#project-status):
+### File Transfer
 
-- Chunked Transfer: Efficient handling of large files with resumable transfers
-- File Integrity: SHA-256 checksums for corruption detection
-- Multiple Protocols: Request-response for direct transfers, gossipsub for announcements
+- The receiver decides which files to accept.
+- The sender hashes the file in 1 MiB chunks. It refuses to send a chunk
+  if its contents have changed since hashing.
+- The receiver verifies each chunk before saving it. On resume, it checks
+  the partial file and requests only missing or damaged chunks.
+- The receiver rejects names that point outside the download directory.
+  If `a.txt` exists, the new file becomes `a (1).txt`, and so on.
 
 ### Clean Architecture
 - Domain-Driven Design: Clear separation between business logic and infrastructure
@@ -120,6 +125,37 @@ other node's peer ID or a reachable address from its `status` output.
 Every command accepts `--data-dir` (default `~/.cipherstream`). Use the
 same directory for `start` and the commands that talk to that node.
 
+### Send and Receive Files
+
+Start a node on each machine. On the sender, replace the example address
+with the receiver's peer ID or a reachable address from its `status` output.
+
+```bash
+cargo run -- send notes.txt --to /ip4/192.0.2.1/tcp/8000
+```
+
+The receiver's `start` terminal shows the sender, file name, size and
+transfer ID. For offer 12, type `y 12` to accept or `n 12` to refuse.
+The ID keeps your answer tied to that file if another offer arrives.
+You can also run `cargo run -- accept 12` or `cargo run -- refuse 12`
+in another terminal on the receiver.
+
+`send` shows progress. Press Ctrl-C in that terminal to cancel. On either node,
+run `cargo run -- transfers` to see active and recent transfers. Use
+`cargo run -- cancel <ID>` with the ID shown on that node.
+
+Files go to `<data-dir>/downloads` by default. On the receiver, pass
+`--download-dir <DIR>` to `start` to change it. Add `--accept-from <PEER_ID>`
+once per trusted sender or `--accept-all` to accept files from anyone.
+Without a terminal, the node refuses all other offers.
+
+If the connection drops, the sender retries for about five minutes
+without progress. If retries stop or the sender restarts, run the same
+`send` command again. If you restart the receiver, use the same data and
+download directories and accept the offer again if prompted. The receiver keeps
+partial files in `.cipherstream-partial` inside the download directory
+and cleans them up after seven days of inactivity.
+
 ### Start Multiple Nodes for Testing
 
 Each running node locks its own data directory. Use `--port 0` to pick a
@@ -150,6 +186,7 @@ use std::sync::Arc;
 async fn main() -> DomainResult<()> {
     // Initialize configuration and event system. Clearing
     // `network.bootstrap_peers` turns the DHT off, for local-only use.
+    // Set `network.local_discovery` to false to disable mDNS.
     let config = Arc::new(AppConfig::default());
     let event_publisher = Arc::new(InMemoryEventPublisher::new());
 
@@ -222,10 +259,10 @@ async fn protect_file() -> DomainResult<()> {
 ## Comprehensive Testing
 
 ```bash
-# Unit tests, including some that connect nodes within the test process
+# Includes tests that start real nodes as separate processes
 cargo test
 
-# Also start real nodes as separate processes
+# Run just the ignored mDNS transfer test, which requires multicast
 ./test.sh integration --no-ignore
 ```
 
@@ -254,8 +291,7 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 
 - Install flamegraph: `cargo install flamegraph`
 - Run flamegraph: `cargo flamegraph -- cargo run -- start --port 8000`
-- Criterion benches: `cargo bench` (see `benches/codec_bench.rs`)
-  - Added benches: `hash_bench.rs`, `request_response_bench.rs`
+- Criterion benches: `cargo bench` (see `benches/codec_bench.rs` and `benches/hash_bench.rs`)
 
 ## Persistence Backend
 
@@ -275,10 +311,14 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - **Identify Protocol**: Peer identification and capability advertising
 - **Secure Transport**: TCP + Noise encryption + Yamux multiplexing
 
+#### File Transfers
+- Send files by peer ID or address and accept or refuse incoming offers
+- Track progress and cancel transfers on either node
+- Resume interrupted transfers using verified chunks
+
 ####  Security & Cryptography
-- **AES-256-GCM**: Hardware-accelerated file encryption  
-- **Ed25519**: Digital signatures for integrity and authenticity
-- **SHA-256**: File hashing for corruption detection
+- **AES-256-GCM and Ed25519**: Library helpers for encryption and signatures
+- **SHA-256**: Chunk verification on both peers
 - **Noise Protocol**: Connection-level encryption and authentication
 
 #### Core Architecture
@@ -291,13 +331,10 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 
 ### Next Development Phase
 
-#### File Transfer Implementation
-- **SendFile Use Case**: Complete peer-to-peer file transfer workflow
-- **ReceiveFile Use Case**: File reception with progress tracking  
-- **Transfer Progress**: Real-time progress updates and resumption capability
+#### File Transfers
+- Send and receive directories
 
 #### ** Enhanced User Interface** 
-- **CLI Improvements**: Rich peer management and transfer commands
 - **Interactive Mode**: Real-time network status and peer monitoring
 
 ###  **Future Enhancements**
@@ -343,7 +380,7 @@ CipherStream leverages **libp2p** - the same networking foundation trusted by:
 
 - Transport Security: Noise protocol for connection-level protection
 - Identity Verification: Cryptographic peer authentication
-- Planned for file transfers: AES-256-GCM encryption and Ed25519 signatures, both already available as library functions
+- File integrity: SHA-256 verification of each chunk before sending and after receipt
 
 ##  Contributing
 
