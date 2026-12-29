@@ -149,7 +149,7 @@ impl Shared {
         }
 
         let accepted = self.policy.everyone || self.policy.peers.contains(&peer);
-        if !accepted && !self.policy.ask {
+        if !accepted && !self.policy.ask && entries.attendants == 0 {
             return refuse(channel, "the receiver does not accept files from you");
         }
         let incoming = entries.by_id.values().filter(|entry| entry.is_receiving());

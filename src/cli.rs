@@ -25,6 +25,9 @@ pub struct Cli {
 pub enum Commands {
     /// Start a new peer node
     Start(StartOptions),
+    /// Watch and control the running node in a live view. It goes on running when
+    /// this is closed. Meanwhile it asks about files that it would refuse.
+    Ui,
     /// Show the peer ID and addresses of the running node
     Status,
     /// Send a file to a peer, continuing where it stopped if it was interrupted
@@ -99,4 +102,9 @@ pub struct StartOptions {
     /// directory]
     #[arg(long, value_name = "DIR")]
     pub download_dir: Option<PathBuf>,
+
+    /// Show peers and transfers, as "ui" does, rather than the log. The node
+    /// stops when this is closed.
+    #[arg(short, long)]
+    pub interactive: bool,
 }

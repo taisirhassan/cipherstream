@@ -23,6 +23,8 @@ pub(super) struct Entries {
     /// The most recent offers that their senders have cancelled. The offer can
     /// arrive after that.
     pub(super) withdrawn: VecDeque<(PeerId, OfferId)>,
+    /// How many [`Attendant`](super::Attendant)s there are
+    pub(super) attendants: usize,
     /// The service was dropped, so nothing may be started any more
     pub(super) closed: bool,
 }
@@ -97,6 +99,7 @@ impl Entries {
             history,
             by_id: BTreeMap::new(),
             withdrawn: VecDeque::new(),
+            attendants: 0,
             closed: false,
         }
     }

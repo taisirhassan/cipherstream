@@ -52,6 +52,7 @@ tempfile = "3.27"
 
 # CLI, errors and logging
 clap = { version = "4.6", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 thiserror = "2.0"
 tracing = "0.1"
 tracing-appender = "0.2"

@@ -133,6 +133,13 @@ impl Transfers {
         self.shared.changed.subscribe()
     }
 
+    /// Ask about files even if the policy is to refuse them, as somebody is looking
+    /// at the transfers. Questions that are open when that ends stay open.
+    pub fn attend(&self) -> Attendant {
+        self.shared.entries().attendants += 1;
+        Attendant(self.shared.clone())
+    }
+
     /// Accept or refuse a file that we are asked about
     pub fn answer(&self, id: u64, accept: bool) -> DomainResult<()> {
         let mut entries = self.shared.entries();
@@ -199,6 +206,16 @@ impl Drop for Transfers {
                 task.abort();
             }
         }
+    }
+}
+
+/// Somebody who can be asked about files until this is dropped, see
+/// [`Transfers::attend`]
+pub struct Attendant(Arc<Shared>);
+
+impl Drop for Attendant {
+    fn drop(&mut self) {
+        self.0.entries().attendants -= 1;
     }
 }
 

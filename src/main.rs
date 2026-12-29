@@ -1,6 +1,7 @@
 mod cli;
 mod console;
 mod logging;
+mod ui;
 
 use cipherstream::{
     application::ApplicationService,
@@ -39,12 +40,17 @@ async fn run(cli: Cli) -> DomainResult<()> {
         .unwrap_or_else(|| AppConfig::default().data_directory);
     let data_dir = data_dir.as_path();
 
-    if !matches!(cli.command, Commands::Start(_)) {
+    if !matches!(cli.command, Commands::Start(_) | Commands::Ui) {
         logging::init_for_command(cli.quiet);
     }
 
     match cli.command {
         Commands::Start(options) => start(data_dir, options, cli.quiet).await?,
+        // Returning also restores the terminal
+        Commands::Ui => tokio::select! {
+            result = terminated() => result?,
+            result = ui::run(data_dir, false) => result?,
+        },
         Commands::Status => {
             let status = control::status(data_dir).await?;
             println!("Peer ID: {}", status.peer_id);
@@ -87,11 +93,15 @@ async fn run(cli: Cli) -> DomainResult<()> {
 
 /// Run a node until the user ends it
 async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainResult<()> {
+    let interactive = options.interactive;
+    if interactive {
+        ui::check_terminal()?;
+    }
     // First, as everything else would write to the files of another node that is
     // already running
     let dir = DataDir::open(data_dir)?;
     // This guard needs to stay in scope, otherwise logs stop writing.
-    let _guard = logging::init_for_node(&data_dir.join("logs"), quiet)?;
+    let _guard = logging::init_for_node(&data_dir.join("logs"), quiet, !interactive)?;
     let port = options.port;
     info!("Starting node on port {}...", port);
 
@@ -118,9 +128,9 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
     let policy = AcceptPolicy {
         everyone: options.accept_all,
         peers: options.accept_from.into_iter().collect(),
-        ask: console::can_ask(),
+        ask: interactive || console::can_ask(),
     };
-    let ask = policy.ask;
+    let ask = policy.ask && !interactive;
     let config = app_service.config.clone();
     let node = Node::start(config, event_publisher, dir, policy).await?;
     info!("Node started on port {}", port);
@@ -128,10 +138,24 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
     // Returning, rather than being killed, flushes the log file
     tokio::select! {
         result = tokio::signal::ctrl_c() => result?,
+        result = terminated() => result?,
         () = console::ask_about_files(node.transfers()), if ask => {}
+        result = ui::run(data_dir, true), if interactive => result?,
     }
     info!("Shutting down");
     Ok(())
+}
+
+/// Returns when the system asks this program to end, such as `kill` does
+async fn terminated() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate())?.recv().await;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::future::pending().await
 }
 
 /// Have the running node send a file, and show the progress until it is received

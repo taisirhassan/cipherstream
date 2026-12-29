@@ -13,10 +13,11 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-/// Log a node to standard output, and to files in `log_dir`.
+/// Log a node to files in `log_dir`, and unless there is something else in the
+/// terminal, to standard output.
 ///
 /// Returns a WorkerGuard that must be kept alive for logs to be written
-pub fn init_for_node(log_dir: &Path, quiet: bool) -> DomainResult<WorkerGuard> {
+pub fn init_for_node(log_dir: &Path, quiet: bool, console: bool) -> DomainResult<WorkerGuard> {
     const FILE_PREFIX: &str = "cipherstream_node";
 
     // File rotation policy
@@ -51,7 +52,7 @@ pub fn init_for_node(log_dir: &Path, quiet: bool) -> DomainResult<WorkerGuard> {
 
     tracing_subscriber::registry()
         .with(log_filter(quiet, "info"))
-        .with(console_layer(BoxMakeWriter::new(std::io::stdout)))
+        .with(console.then(|| console_layer(BoxMakeWriter::new(std::io::stdout))))
         .with(file_layer)
         .init();
 
