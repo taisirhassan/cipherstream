@@ -3,13 +3,12 @@
 use cipherstream::{
     AppConfig, InMemoryEventPublisher, LibP2pNetworkService,
     file_transfer::{
-        AcceptPolicy, ContentId, DataReply, DataRequest, Direction, Offer, OfferReply, Transfer,
-        TransferState, Transfers,
+        AcceptPolicy, Direction, Transfer, TransferState, Transfers,
         files::{ChunkHashes, SourceFile},
-        types::{CHUNK_SIZE, MAX_FILE_SIZE},
     },
     infrastructure::{data_dir::DataDir, network::IncomingRequest},
     node::Node,
+    protocol::{CHUNK_SIZE, ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferReply},
 };
 use libp2p::{Multiaddr, multiaddr::Protocol};
 use std::cell::Cell;

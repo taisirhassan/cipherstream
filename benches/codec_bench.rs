@@ -1,7 +1,4 @@
-use cipherstream::file_transfer::{
-    DataReply, DataRequest, MessageCodec,
-    types::{CHUNK_SIZE, DATA_PROTOCOL},
-};
+use cipherstream::protocol::{CHUNK_SIZE, DATA_PROTOCOL, DataReply, DataRequest, MessageCodec};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use futures::{executor::block_on, io::Cursor};
 use libp2p::{StreamProtocol, request_response::Codec};

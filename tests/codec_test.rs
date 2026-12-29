@@ -1,10 +1,10 @@
 //! The codec parses bytes sent by untrusted peers, so malformed frames must
 //! produce an error rather than a panic or an attacker-sized allocation.
 
-use cipherstream::file_transfer::{
-    ContentId, DataReply, DataRequest, MessageCodec, Offer, OfferReply,
-    files::ChunkHashes,
-    types::{CHUNK_SIZE, DATA_PROTOCOL, OFFER_PROTOCOL},
+use cipherstream::file_transfer::files::ChunkHashes;
+use cipherstream::protocol::{
+    CHUNK_SIZE, ContentId, DATA_PROTOCOL, DataReply, DataRequest, MessageCodec, OFFER_PROTOCOL,
+    Offer, OfferReply,
 };
 use futures::{executor::block_on, io::Cursor};
 use libp2p::{StreamProtocol, request_response::Codec};

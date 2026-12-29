@@ -3,8 +3,8 @@
 //! The node listens on a loopback port. It writes the port to a file in its data
 //! directory, together with a token that proves that a client can read that file.
 //! The client sends one line of JSON, and the node answers with one. After
-//! [`Request::Send`], more lines follow that report the progress. The answer to
-//! [`Request::Watch`] is a [`Snapshot`], followed by another one after each change.
+//! `Request::Send`, more lines follow that report the progress. The answer to
+//! `Request::Watch` is a [`Snapshot`], followed by another one after each change.
 
 use crate::core::{crypto, traits::DomainResult};
 use crate::file_transfer::{Transfer, Transfers};
