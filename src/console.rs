@@ -2,7 +2,7 @@
 
 use cipherstream::{
     core::traits::DomainResult,
-    file_transfer::{Direction, Transfer, TransferState, Transfers},
+    file_transfer::{Direction, FoundFile, MAX_FOUND, OwnFile, Transfer, TransferState, Transfers},
     infrastructure::network::PeerStatus,
 };
 use std::io::IsTerminal;
@@ -45,15 +45,11 @@ pub fn print_transfers(transfers: &[Transfer]) {
     }
     println!("{:>4}  {:>9}  {:>4}  FILE", "ID", "SIZE", "DONE");
     for transfer in transfers {
-        let direction = match transfer.direction {
-            Direction::Sending => "to",
-            Direction::Receiving => "from",
-        };
         let Transfer { id, name, peer, .. } = transfer;
         let size = format_size(transfer.size);
         let percent = percent(transfer);
         println!("{id:>4}  {size:>9}  {percent:>3}%  {name}");
-        println!("{:23}{direction} {peer}", "");
+        println!("{:23}{} {peer}", "", relation(transfer));
         println!("{:23}{}", "", describe(transfer));
         if transfer.direction == Direction::Receiving
             && let Some(path) = &transfer.path
@@ -63,9 +59,58 @@ pub fn print_transfers(transfers: &[Transfer]) {
     }
 }
 
+/// What the peer of a transfer has to do with it
+pub fn relation(transfer: &Transfer) -> &'static str {
+    match transfer.direction {
+        Direction::Sending => "to",
+        Direction::Receiving if transfer.sources.is_some() => "published by",
+        Direction::Receiving => "from",
+    }
+}
+
+pub fn print_shared(files: &[OwnFile]) {
+    if files.is_empty() {
+        println!("No files are shared");
+        return;
+    }
+    println!("{:>9}  FILE", "SIZE");
+    for file in files {
+        println!("{:>9}  {}", format_size(file.size), file.name);
+        println!("{:11}{}", "", file.file);
+        println!("{:11}{}", "", file.path);
+        println!("{:11}published by {}", "", file.publisher);
+        if !file.available {
+            println!("{:11}changed or removed, so nobody can get it", "");
+        }
+    }
+}
+
+pub fn print_found(files: &[FoundFile]) {
+    if files.is_empty() {
+        println!("No files found");
+        return;
+    }
+    println!("{:>9}  {:>5}  FILE", "SIZE", "PEERS");
+    for file in files {
+        let (size, peers) = (format_size(file.size), file.peers);
+        println!("{size:>9}  {peers:>5}  {}", file.name);
+        println!("{:18}{}", "", file.file);
+        println!("{:18}published by {}", "", file.publisher);
+    }
+    if files.len() >= MAX_FOUND {
+        println!("There can be more. To find them, search for a part of the name.");
+    }
+}
+
 /// What a transfer is doing, or how it ended
 pub fn describe(transfer: &Transfer) -> String {
     let sending = transfer.direction == Direction::Sending;
+    match (&transfer.state, transfer.sources) {
+        (TransferState::Active, Some(1)) => return "receiving from 1 peer".into(),
+        (TransferState::Active, Some(count)) => return format!("receiving from {count} peers"),
+        (TransferState::Interrupted, Some(_)) => return "interrupted, looking for peers".into(),
+        _ => {}
+    }
     match &transfer.state {
         TransferState::Preparing => "preparing".into(),
         TransferState::Asking => format!(
@@ -164,20 +209,34 @@ impl Drop for Progress {
     }
 }
 
-/// Report how sending a file has ended
-pub fn report_sent(transfer: &Transfer) -> DomainResult<()> {
+/// Report how sending or getting a file has ended
+pub fn report_end(transfer: &Transfer) -> DomainResult<()> {
     let Transfer { name, peer, .. } = transfer;
+    let size = format_size(transfer.size);
+    let sending = transfer.direction == Direction::Sending;
     match &transfer.state {
+        TransferState::Done if sending => println!("Sent {name} ({size}) to {peer}"),
         TransferState::Done => {
-            println!("Sent {name} ({}) to {peer}", format_size(transfer.size));
-            Ok(())
+            println!("Received {name} ({size}), published by {peer}");
+            if let Some(path) = &transfer.path {
+                println!("{}", path.display());
+            }
         }
         TransferState::Refused(reason) => {
-            Err(format!("The receiver refused {name}: {reason}").into())
+            return Err(format!("The receiver refused {name}: {reason}").into());
         }
-        TransferState::Failed(reason) => Err(format!("Failed to send {name}: {reason}").into()),
-        _ => Err(format!("Sending {name} was cancelled").into()),
+        TransferState::Failed(reason) => {
+            let action = if sending { "send" } else { "get" };
+            let error = format!("Failed to {action} {name}: {reason}");
+            return Err(match &transfer.path {
+                // It was received, but could not be shared
+                Some(path) if !sending => format!("{error}\n{}", path.display()).into(),
+                _ => error.into(),
+            });
+        }
+        _ => return Err(format!("The transfer of {name} was cancelled").into()),
     }
+    Ok(())
 }
 
 /// Whether there is somebody to ask

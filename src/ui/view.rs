@@ -1,7 +1,7 @@
 //! Draws the interactive mode.
 
 use super::app::{App, Focus, Question};
-use crate::console::{describe, format_size, peer_state, percent};
+use crate::console::{describe, format_size, peer_state, percent, relation};
 use cipherstream::{
     file_transfer::{Direction, Transfer, TransferState},
     infrastructure::network::PeerStatus,
@@ -272,13 +272,9 @@ fn peer_details(peer: &PeerStatus) -> Vec<Line<'_>> {
 fn transfer_details<'a>(app: &App, transfer: &'a Transfer) -> Vec<Line<'a>> {
     let Transfer { id, name, peer, .. } = transfer;
     let size = format_size(transfer.size);
-    let direction = match transfer.direction {
-        Direction::Sending => "to",
-        Direction::Receiving => "from",
-    };
     // The name can be long, so it comes after what matters more
     let mut lines = vec![
-        Line::from(format!("{id} {direction} {peer}")),
+        Line::from(format!("{id} {} {peer}", relation(transfer))),
         Line::from(state(app, transfer)),
         Line::from(format!("{size}, {name}")),
     ];
@@ -392,6 +388,25 @@ mod tests {
         press(&mut app, KeyCode::Char('s'));
         let text = screen(&app, 120, 30);
         assert!(text.contains("Which file to send to peer-1?"), "{text}");
+    }
+
+    #[test]
+    fn it_shows_how_many_peers_a_file_comes_from() {
+        for (sources, state, expected) in [
+            (3, TransferState::Active, "receiving from 3 peers"),
+            (1, TransferState::Active, "receiving from 1 peer"),
+            (0, TransferState::Interrupted, "interrupted, looking for"),
+        ] {
+            let transfers = vec![Transfer {
+                sources: Some(sources),
+                ..transfer(1, state)
+            }];
+            let mut app = app(vec![], transfers);
+            press(&mut app, KeyCode::Tab);
+            let text = screen(&app, 80, 24);
+            assert!(text.contains(expected), "{expected}:\n{text}");
+            assert!(text.contains("1 published by peer-1"), "{text}");
+        }
     }
 
     #[test]

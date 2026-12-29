@@ -2,6 +2,7 @@
 
 use super::types::{CHUNK_SIZE, ContentId, MAX_FILE_SIZE};
 use ring::digest::{Context, SHA256, digest};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ const MAX_NAME_SIZE: usize = 240;
 const ABANDONED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The hash of each chunk of a file
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChunkHashes {
     size: u64,
     hashes: Vec<Hash>,
@@ -118,18 +119,20 @@ fn finish(context: Context) -> Hash {
 /// changed or replaced after that, nobody has agreed to send what it is then.
 ///
 /// It is not kept open, as there can be more of them than a process may open.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceFile {
     path: PathBuf,
     version: Version,
 }
 
 /// Tells apart different files, and most versions of the same one
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Version {
     size: u64,
     modified: Option<SystemTime>,
+    /// Can be another one after the computer was restarted, so it is not stored
     #[cfg(unix)]
+    #[serde(skip)]
     inode: (u64, u64),
 }
 
@@ -167,6 +170,21 @@ impl SourceFile {
 
     pub fn size(&self) -> u64 {
         self.version.size
+    }
+
+    /// Whether the file seems to be there as it was. This is only a hint, unlike
+    /// what [`Self::read_chunk`] returns.
+    pub fn is_current(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|metadata| {
+            let Version { size, modified, .. } = Version::of(&metadata);
+            metadata.is_file() && (size, modified) == (self.version.size, self.version.modified)
+        })
+    }
+
+    /// The same, but this also notices most files that only look the same. It does not
+    /// work after [`Self`] was stored.
+    pub fn is_unchanged(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|metadata| Version::of(&metadata) == self.version)
     }
 
     /// Hash the file. This calls `progress` with the number of bytes read so far,
@@ -239,7 +257,7 @@ impl Downloads {
             let entry = entry?;
             // If somebody has put something else here, it is not ours to delete
             let name = entry.file_name();
-            if !name.to_str().is_some_and(ContentId::is_hex) {
+            if name.to_str().and_then(ContentId::from_hex).is_none() {
                 continue;
             }
             let is_abandoned = |metadata: Metadata| {
@@ -286,7 +304,7 @@ impl Downloads {
 }
 
 /// Create a directory that only our user can access, if there is none
-fn create_private_dir(path: &Path) -> io::Result<()> {
+pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -395,7 +413,8 @@ impl PartialFile {
         self.file.write_all(chunk)
     }
 
-    /// Give the complete file its name, or if that is taken, a similar one
+    /// Give the complete file its name, or if that is taken, a similar one.
+    /// Returns where it is.
     pub fn finish(self, name: &str) -> io::Result<PathBuf> {
         // Cuts off anything that was there before
         self.file.set_len(self.hashes.size)?;

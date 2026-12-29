@@ -82,8 +82,9 @@ impl DataDir {
         Ok(())
     }
 
-    /// Only the current user can read these
-    fn temporary_file(&self, contents: &[u8]) -> io::Result<NamedTempFile> {
+    /// Prepare a file that only the current user can read. It can be moved to
+    /// anywhere in this directory, and is deleted otherwise.
+    pub(crate) fn temporary_file(&self, contents: &[u8]) -> io::Result<NamedTempFile> {
         let mut file = NamedTempFile::new_in(&self.path)?;
         file.write_all(contents)?;
         Ok(file)

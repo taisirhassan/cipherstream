@@ -2,7 +2,7 @@ mod console;
 mod ui;
 
 use clap::{Parser, Subcommand};
-use console::Progress;
+use console::{Progress, format_size};
 use libp2p::PeerId;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,7 +27,7 @@ use cipherstream::{
     application::ApplicationService,
     control,
     core::traits::{DomainResult, NetworkService},
-    file_transfer::AcceptPolicy,
+    file_transfer::{AcceptPolicy, ContentId},
     infrastructure::{
         AppConfig, InMemoryEventPublisher, LibP2pNetworkService, data_dir::DataDir,
         network::NetworkEvent,
@@ -96,6 +96,44 @@ enum Commands {
         /// Peer ID or address, for example /ip4/192.0.2.1/tcp/8000
         #[arg(short, long, value_name = "PEER")]
         to: String,
+    },
+    /// Share files with everybody: any peer that connects to the running node can
+    /// find and get them, without asking. They stay where they are, and are shared
+    /// until they are changed, removed or unshared.
+    Share {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Stop sharing a file
+    Unshare {
+        /// Path or ID of the file, as listed by "shared"
+        file: String,
+    },
+    /// List the files that the running node shares
+    Shared,
+    /// Find files that connected peers share. Each peer tells about 256 files at
+    /// most, so search for a part of the name if one shares more.
+    Search {
+        /// Part of the name, in upper or lower case. [default: any name]
+        #[arg(default_value = "", hide_default_value = true)]
+        text: String,
+
+        /// Also ask this peer, given by its ID or address (repeatable)
+        #[arg(short, long, value_name = "PEER")]
+        from: Vec<String>,
+    },
+    /// Get a file from all peers that share it, at the same time
+    Get {
+        /// ID of the file, as listed by "search"
+        file: String,
+
+        /// Also ask this peer, given by its ID or address (repeatable)
+        #[arg(short, long, value_name = "PEER")]
+        from: Vec<String>,
+
+        /// Then share the file with everybody as well
+        #[arg(long)]
+        share: bool,
     },
     /// List the files that are being sent and received, and recent ones
     Transfers,
@@ -227,7 +265,22 @@ async fn send_file(data_dir: &Path, file: &Path, peer: String) -> DomainResult<(
     let interrupted = tokio::signal::ctrl_c();
     let end = control::send_file(data_dir, path, peer, interrupted, report).await;
     drop(progress);
-    console::report_sent(&end?)
+    console::report_end(&end?)
+}
+
+/// Have the running node get a file, and show the progress until it is there
+async fn get_file(
+    data_dir: &Path,
+    file: String,
+    from: Vec<String>,
+    share: bool,
+) -> DomainResult<()> {
+    let mut progress = Progress::new();
+    let report = |transfer: &_| progress.show(transfer);
+    let interrupted = tokio::signal::ctrl_c();
+    let end = control::get_file(data_dir, file, from, share, interrupted, report).await;
+    drop(progress);
+    console::report_end(&end?)
 }
 
 /// Returns when the system asks this program to end, such as `kill` does
@@ -331,6 +384,31 @@ async fn run(cli: Cli) -> DomainResult<()> {
             }
         }
         Commands::Send { file, to } => send_file(&data_dir, &file, to).await?,
+        Commands::Share { files } => {
+            for file in files {
+                let path = std::path::absolute(file)?;
+                let own = control::share_file(&data_dir, path).await?;
+                println!("Sharing {} ({})", own.name, format_size(own.size));
+                println!("To get it, use: cipherstream get {}", own.file);
+            }
+        }
+        Commands::Unshare { file } => {
+            let file = match ContentId::from_hex(&file) {
+                Some(_) => file,
+                None => std::path::absolute(&file)?.display().to_string(),
+            };
+            let own = control::unshare_file(&data_dir, file).await?;
+            println!("Stopped sharing {}", own.name);
+        }
+        Commands::Shared => {
+            let files = control::shared_files(&data_dir).await?;
+            console::print_shared(&files);
+        }
+        Commands::Search { text, from } => {
+            let files = control::search(&data_dir, text, from).await?;
+            console::print_found(&files);
+        }
+        Commands::Get { file, from, share } => get_file(&data_dir, file, from, share).await?,
         Commands::Transfers => {
             let transfers = control::transfers(&data_dir).await?;
             console::print_transfers(&transfers);

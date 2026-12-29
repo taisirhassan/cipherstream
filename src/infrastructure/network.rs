@@ -4,7 +4,8 @@ use crate::core::{
 };
 use crate::file_transfer::{
     DataReply, DataRequest, MessageCodec, Offer, OfferReply,
-    service::{CHUNKS_AT_ONCE, MAX_DOWNLOADS_PER_PEER, MAX_OFFERS},
+    fetch::CHUNKS_AT_ONCE,
+    service::{MAX_DOWNLOADS, MAX_OFFERS},
     types::{DATA_PROTOCOL, OFFER_PROTOCOL},
 };
 use crate::infrastructure::{config::AppConfig, data_dir::DataDir};
@@ -16,7 +17,9 @@ use libp2p::{
     gossipsub, identify, identity, kad, mdns,
     multiaddr::Protocol,
     noise, ping,
-    request_response::{self, OutboundFailure, OutboundRequestId, ResponseChannel},
+    request_response::{
+        self, InboundRequestId, OutboundFailure, OutboundRequestId, ResponseChannel,
+    },
     swarm::{
         ConnectionId, NetworkBehaviour, SwarmEvent,
         behaviour::toggle::Toggle,
@@ -81,8 +84,14 @@ const OFFER_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Requests for data in progress per connection, each of which can hold a file
 /// chunk in memory. This has to suffice for the downloads in both directions,
-/// and for cancelling as many offers as there can be.
-const MAX_DATA_STREAMS: usize = 2 * (MAX_DOWNLOADS_PER_PEER * CHUNKS_AT_ONCE + MAX_OFFERS);
+/// and for cancelling as many offers as there can be. All downloads can be from
+/// the same peer if our user has asked for some of the files.
+const MAX_DATA_STREAMS: usize = 2 * (MAX_DOWNLOADS * CHUNKS_AT_ONCE + MAX_OFFERS);
+
+/// Requests for data that are answered at a time. That takes until the peer has
+/// read the answer, and anybody may request what is shared, so this is what
+/// limits how much memory that takes up. More are dropped.
+const MAX_ANSWERS: usize = 256;
 
 const DATA_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -324,6 +333,7 @@ impl LibP2pNetworkService {
             request_tx,
             offers: HashMap::new(),
             data_requests: HashMap::new(),
+            answers: HashSet::new(),
             bootstrapped: !dht_enabled,
             connections: HashMap::new(),
             local_peers: HashMap::new(),
@@ -514,6 +524,8 @@ struct SwarmTask {
     /// Callers waiting for an answer from another peer
     offers: HashMap<OutboundRequestId, Outcome<OfferReply>>,
     data_requests: HashMap<OutboundRequestId, Outcome<DataReply>>,
+    /// The requests for data that we are answering, see [`MAX_ANSWERS`]
+    answers: HashSet<InboundRequestId>,
     /// Whether joining the DHT has been started, or is not wanted
     bootstrapped: bool,
     /// The open connections, with the address if it was us who connected
@@ -849,12 +861,14 @@ impl SwarmTask {
                     );
                 }
                 CipherStreamBehaviourEvent::Data(event) => {
-                    handle_request_event(
-                        event,
-                        &mut self.data_requests,
-                        &self.request_tx,
-                        IncomingRequest::Data,
-                    );
+                    if limit_answers(&mut self.answers, &event) {
+                        handle_request_event(
+                            event,
+                            &mut self.data_requests,
+                            &self.request_tx,
+                            IncomingRequest::Data,
+                        );
+                    }
                 }
                 CipherStreamBehaviourEvent::Ping(event) => self.handle_ping_event(event),
                 CipherStreamBehaviourEvent::Gossipsub(event) => self.handle_gossipsub_event(event),
@@ -1164,6 +1178,36 @@ fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
     }
 }
 
+/// Keep track of the requests that are being answered. Returns false if this is
+/// one too many, and has to be dropped.
+fn limit_answers(
+    answers: &mut HashSet<InboundRequestId>,
+    event: &request_response::Event<DataRequest, DataReply>,
+) -> bool {
+    use request_response::{Event, Message};
+    match event {
+        // Has to arrive, and the answer takes up no memory to speak of
+        Event::Message {
+            message:
+                Message::Request {
+                    request: DataRequest::Withdraw(_),
+                    ..
+                },
+            ..
+        } => true,
+        Event::Message {
+            message: Message::Request { request_id, .. },
+            ..
+        } => answers.len() < MAX_ANSWERS && answers.insert(*request_id),
+        // One of these follows every request, even if it is dropped
+        Event::ResponseSent { request_id, .. } | Event::InboundFailure { request_id, .. } => {
+            answers.remove(request_id);
+            true
+        }
+        _ => true,
+    }
+}
+
 /// Pass on requests to whoever handles them, and answers to whoever waits for them
 fn handle_request_event<Request, Response>(
     event: request_response::Event<Request, Response>,
@@ -1245,8 +1289,9 @@ impl NetworkService for LibP2pNetworkService {
 mod tests {
     use super::*;
     use crate::core::traits::EventHandler;
-    use crate::file_transfer::files::ChunkHashes;
+    use crate::file_transfer::{Query, files::ChunkHashes};
     use crate::infrastructure::events::InMemoryEventPublisher;
+    use futures::stream::FuturesUnordered;
     use libp2p::{
         core::{ConnectedPoint, Endpoint, transport::PortUse},
         swarm::{FromSwarm, behaviour::ConnectionEstablished},
@@ -1591,6 +1636,71 @@ mod tests {
             !peers.iter().any(|p| p.id == sender_id && p.connected)
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn only_some_requests_are_answered_at_a_time() {
+        let node = offline_node().await;
+        let addr = listen(&node).await;
+        let mut requests = node.take_requests().unwrap();
+        // One peer cannot make that many
+        let mut peers = Vec::new();
+        for _ in 0..=MAX_ANSWERS / MAX_DATA_STREAMS {
+            let peer = offline_node().await;
+            peer.connect_to_peer(addr.clone()).await.unwrap();
+            peers.push(peer);
+        }
+        let id = node.local_peer_id();
+        let request = |i: usize| {
+            let request = DataRequest::Search(Query::Name(i.to_string()));
+            peers[i % peers.len()].request_data(id, request)
+        };
+
+        let mut replies: FuturesUnordered<_> = (0..MAX_ANSWERS + 5).map(request).collect();
+        let mut channels = Vec::new();
+        let mut dropped = 0;
+        while channels.len() < MAX_ANSWERS || dropped < 5 {
+            tokio::select! {
+                Some(IncomingRequest::Data(_, _, channel)) = requests.recv() => {
+                    channels.push(channel);
+                }
+                Some(reply) = replies.next() => {
+                    assert!(matches!(reply, Err(RequestError::Lost(_))));
+                    dropped += 1;
+                }
+            }
+        }
+        assert_eq!((channels.len(), dropped), (MAX_ANSWERS, 5));
+        // Offers can still be cancelled
+        let answer = async {
+            let request = requests.recv().await;
+            let Some(IncomingRequest::Data(_, DataRequest::Withdraw(7), channel)) = request else {
+                panic!("not cancelled");
+            };
+            node.reply_with_data(channel, DataReply::Withdrawn);
+        };
+        let withdraw = peers[0].request_data(id, DataRequest::Withdraw(7));
+        let (reply, ()) = tokio::join!(withdraw, answer);
+        assert_eq!(reply.unwrap(), DataReply::Withdrawn);
+
+        // Both an answer and the lack of one make room for others
+        for (i, channel) in channels.into_iter().enumerate() {
+            if i % 2 == 0 {
+                node.reply_with_data(channel, DataReply::Withdrawn);
+            }
+        }
+        while replies.next().await.is_some() {}
+        for _ in 0..2 {
+            let mut replies: FuturesUnordered<_> = (0..MAX_ANSWERS).map(request).collect();
+            while !replies.is_empty() {
+                tokio::select! {
+                    Some(IncomingRequest::Data(_, _, channel)) = requests.recv() => {
+                        node.reply_with_data(channel, DataReply::Withdrawn);
+                    }
+                    Some(reply) = replies.next() => assert_eq!(reply.unwrap(), DataReply::Withdrawn),
+                }
+            }
+        }
     }
 
     #[tokio::test]

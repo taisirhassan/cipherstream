@@ -539,6 +539,7 @@ pub mod tests {
             id,
             direction: Direction::Receiving,
             peer: "peer-1".into(),
+            sources: None,
             name: format!("file-{id}.txt"),
             size: 1000,
             done: 0,

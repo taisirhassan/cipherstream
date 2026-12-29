@@ -3,8 +3,12 @@
 //! The sender offers a file. That request is answered only once the receiver has
 //! the file or does not want it, so the connection stays open until then. In the
 //! meantime the receiver requests the data, in chunks that it can verify.
+//!
+//! A file that is shared can be requested in the same way without an offer, by
+//! anybody. [`DataRequest::Search`] tells which ones there are.
 
 use super::codec::Message;
+use super::index::SharedFile;
 use serde::{Deserialize, Serialize};
 
 pub const OFFER_PROTOCOL: &str = "/cipherstream/offer/1.0.0";
@@ -28,9 +32,11 @@ impl ContentId {
         hex::encode(self.0)
     }
 
-    /// Whether this is what [`Self::to_hex`] returns for some file
-    pub(super) fn is_hex(text: &str) -> bool {
-        hex::decode_to_slice(text, &mut [0; 32]).is_ok() && !text.contains(char::is_uppercase)
+    /// Read what [`Self::to_hex`] returns
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let mut id = [0; 32];
+        hex::decode_to_slice(text, &mut id).ok()?;
+        (!text.contains(char::is_uppercase)).then_some(Self(id))
     }
 }
 
@@ -72,18 +78,33 @@ pub enum DataRequest {
     /// The sender has cancelled an offer. That would not get through as part of
     /// the other protocol while there are as many offers as it allows.
     Withdraw(OfferId),
+    /// Which files the peer shares
+    Search(Query),
 }
+
+/// Which shared files to look for
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Query {
+    /// Those with this text in their name, whatever its case is
+    Name(String),
+    File(ContentId),
+}
+
+/// How many files a peer tells about at a time
+pub const MAX_RESULTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DataReply {
     Data(#[serde(with = "serde_bytes")] Vec<u8>),
-    /// The file is not offered to this peer, at least not now: the sender may
-    /// have been restarted. If it was cancelled, the offer is withdrawn as well.
+    /// The file is not shared or offered to this peer, at least not now: the sender
+    /// may have been restarted. If it was cancelled, the offer is withdrawn as well.
     NotOffered,
     /// There is no such data, or it cannot be read
     Refused(String),
     /// The offer is forgotten, if there was one
     Withdrawn,
+    /// The files that were searched for, but not more than [`MAX_RESULTS`]
+    Files(Vec<SharedFile>),
 }
 
 impl Message for Offer {

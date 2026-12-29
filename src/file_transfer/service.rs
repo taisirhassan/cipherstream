@@ -7,19 +7,28 @@
 //! Each file that is being received has one task, from the first offer until the
 //! transfer has ended. Everything that happens to it is an [`Event`] for that
 //! task, so nothing else touches the file.
+//!
+//! The same goes for files that our user has asked for. Those come from all peers
+//! that share them, see [`sharing`].
 
+pub mod sharing;
+
+use self::sharing::Wanted;
+use super::fetch::{Chunks, FetchError, Sources};
 use super::files::{ChunkHashes, Downloads, PartialFile, SourceFile, check_name, printable};
 use super::history::History;
+use super::index::Index;
 use super::types::{ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferId, OfferReply};
 use crate::core::traits::DomainResult;
 use crate::infrastructure::data_dir::DataDir;
 use crate::infrastructure::network::{IncomingRequest, LibP2pNetworkService, RequestError};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::future::Either;
 use libp2p::{Multiaddr, PeerId, request_response::ResponseChannel};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -32,12 +41,8 @@ pub(crate) const MAX_OFFERS: usize = 8;
 
 /// How many files are downloaded at a time. The others wait. One peer cannot
 /// keep all others waiting.
-const MAX_DOWNLOADS: usize = 8;
-pub(crate) const MAX_DOWNLOADS_PER_PEER: usize = 4;
-
-/// How many chunks of a file are requested at a time, so that the connection is
-/// busy while we wait for the next one
-pub(crate) const CHUNKS_AT_ONCE: usize = 4;
+pub(crate) const MAX_DOWNLOADS: usize = 8;
+const MAX_DOWNLOADS_PER_PEER: usize = 4;
 
 /// How many files may be on their way to us, including those that wait for the
 /// user. A peer that is restarted can offer new ones while we still expect it to
@@ -54,13 +59,15 @@ const MAX_WITHDRAWN: usize = 128;
 /// What a sender gets to know about problems on our side
 const STORAGE_FAILED: &str = "the receiver could not store the file";
 
-/// Transfers that have ended are listed until there are more than this
+/// When a transfer starts, the oldest ones that have ended are forgotten, so that
+/// there are no more than this together with the new one
 const MAX_ENDED: usize = 100;
 
-/// How long to keep trying to reach a receiver without getting any further
+/// How long to keep trying to send or get a file without getting any further
 const RETRY_FOR: Duration = Duration::from_secs(5 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const TOO_LONG: &str = "no data arrived for too long";
 
 /// How long a sender has to come back after an interruption. This is longer than
 /// it tries to.
@@ -116,7 +123,11 @@ impl TransferState {
 pub struct Transfer {
     pub id: u64,
     pub direction: Direction,
+    /// Who sends or receives the file, or who has published it if our user has
+    /// asked for it
     pub peer: String,
+    /// How many peers we get the file from, if our user has asked for it
+    pub sources: Option<usize>,
     pub name: String,
     pub size: u64,
     /// How many bytes have been transferred, or hashed while preparing
@@ -143,7 +154,9 @@ pub struct Transfers {
 
 struct Shared {
     network: Arc<LibP2pNetworkService>,
+    data_dir: Arc<DataDir>,
     downloads: Arc<Downloads>,
+    index: Arc<Index>,
     policy: AcceptPolicy,
     entries: Mutex<Entries>,
     changed: watch::Sender<()>,
@@ -163,7 +176,10 @@ struct Entries {
 
 struct Entry {
     transfer: Transfer,
+    /// Who sends or receives the file. This is us if our user has asked for it.
     peer: PeerId,
+    /// Chosen by the sender. If our user has asked for the file, there is no offer,
+    /// and this means nothing.
     offer_id: OfferId,
     /// Unknown until a file to send has been hashed
     file: Option<ContentId>,
@@ -238,11 +254,11 @@ enum Failure {
     Storage(io::Error),
 }
 
-impl From<RequestError> for Failure {
-    fn from(error: RequestError) -> Self {
+impl From<FetchError> for Failure {
+    fn from(error: FetchError) -> Self {
         match error {
-            RequestError::Lost(_) => Self::Interrupted(error.to_string()),
-            RequestError::Unsupported => Self::Failed(error.to_string()),
+            FetchError::Interrupted(error) => Self::Interrupted(error),
+            FetchError::Failed(error) => Self::Failed(error),
         }
     }
 }
@@ -256,10 +272,13 @@ impl From<io::Error> for Failure {
 /// What the task that receives a file works with
 struct Incoming {
     id: u64,
-    peer: PeerId,
+    /// Those that have the file. For an offer, that is the one who has made it.
+    peers: Vec<PeerId>,
     offer: Offer,
     /// Where the sender waits for the outcome, unless it has got one
     channel: Option<ResponseChannel<OfferReply>>,
+    /// Set if our user has asked for the file, so that nobody has offered it
+    wanted: Option<Wanted>,
     events: Events,
 }
 
@@ -321,10 +340,10 @@ impl Drop for Attendant {
     }
 }
 
-/// Decides when to try again to send a file, and when to give up
+/// Decides when to try again to send or get a file, and when to give up
 #[derive(Default)]
 struct Retries {
-    /// How far the receiver has got
+    /// How far we, or the receiver, have got
     done: u64,
     /// How often, and for how long, we have tried without getting any further
     failures: u32,
@@ -335,10 +354,7 @@ impl Retries {
     /// How long to wait after an attempt that took up some time without success
     fn next(&mut self, done: u64, wasted: Duration) -> Option<Duration> {
         if done > self.done {
-            *self = Self {
-                done,
-                ..Self::default()
-            };
+            self.advance(done);
         } else {
             self.wasted += wasted;
         }
@@ -350,6 +366,20 @@ impl Retries {
         self.failures += 1;
         self.wasted += delay;
         Some(delay)
+    }
+
+    /// Something has arrived, so all that was wasted before does not count any more
+    fn advance(&mut self, done: u64) {
+        *self = Self {
+            done,
+            ..Self::default()
+        };
+    }
+
+    /// How long the next attempt can take without getting any further. The last one
+    /// gets some time as well.
+    fn remaining(&self) -> Duration {
+        RETRY_FOR.saturating_sub(self.wasted).max(MAX_RETRY_DELAY)
     }
 }
 
@@ -363,16 +393,23 @@ impl Transfers {
         policy: AcceptPolicy,
     ) -> DomainResult<Self> {
         let downloads = open_downloads(download_dir).await?;
-        let history = blocking(move || History::open(data_dir))
+        let dir = data_dir.clone();
+        let history = blocking(move || History::open(dir))
             .await
             .map_err(|e| format!("Failed to read the earlier transfers: {e}"))?;
+        let dir = data_dir.clone();
+        let index = blocking(move || Index::open(dir))
+            .await
+            .map_err(|e| format!("Failed to read which files are shared: {e}"))?;
         // Last, as this cannot be done again if something else fails
         let requests = network
             .take_requests()
             .ok_or("Something else handles the file transfers already")?;
         let shared = Arc::new(Shared {
             network,
+            data_dir,
             downloads,
+            index: Arc::new(index),
             policy,
             entries: Mutex::new(Entries::new(history)),
             changed: watch::Sender::new(()),
@@ -407,6 +444,7 @@ impl Transfers {
             id: 0,
             direction: Direction::Sending,
             peer: peer.to_string(),
+            sources: None,
             name,
             size: source.size(),
             done: 0,
@@ -483,7 +521,14 @@ impl Transfers {
                     let (network, peer) = (self.shared.network.clone(), entry.peer);
                     let request = DataRequest::Withdraw(entry.offer_id);
                     entries.spawn(id, async move {
-                        let _ = network.request_data(peer, request).await;
+                        // It can be lost, or the receiver can be too busy
+                        for seconds in [1, 2, 4, 8, 16] {
+                            let reply = network.request_data(peer, request.clone()).await;
+                            let Err(RequestError::Lost(_)) = reply else {
+                                return;
+                            };
+                            tokio::time::sleep(Duration::from_secs(seconds)).await;
+                        }
                     });
                 }
             }
@@ -532,12 +577,13 @@ impl Entries {
         // Those with a task may still have to clean up
         let ended = |entry: &Entry| entry.transfer.state.has_ended() && !entry.is_receiving();
         let count = self.by_id.values().filter(|entry| ended(entry)).count();
-        let oldest = self.by_id.iter().find(|(_, entry)| ended(entry));
-        if count >= MAX_ENDED
-            && let Some((&id, _)) = oldest
-        {
-            self.by_id.remove(&id);
-        }
+        // The oldest ones, and room for this one
+        let mut excess = (count + 1).saturating_sub(MAX_ENDED);
+        self.by_id.retain(|_, entry| {
+            let remove = excess > 0 && ended(entry);
+            excess -= usize::from(remove);
+            !remove
+        });
 
         let entry = Entry {
             transfer,
@@ -626,6 +672,8 @@ impl Entries {
     fn record(&mut self, id: u64, reply: &OfferReply) {
         if let Some(entry) = self.by_id.get(&id)
             && let Some(file) = entry.file
+            // Otherwise nobody has offered it
+            && entry.transfer.sources.is_none()
             // This is no answer, as the file can be offered again
             && *reply != OfferReply::Interrupted
         {
@@ -907,7 +955,12 @@ impl Shared {
                 self.withdraw(peer, offer_id);
                 DataReply::Withdrawn
             }
-            DataRequest::Hashes { file, page } => match self.source(peer, file, None) {
+            DataRequest::Search(query) => {
+                let index = self.index.clone();
+                let search = blocking(move || Ok(index.search(&query)));
+                DataReply::Files(search.await.unwrap_or_default())
+            }
+            DataRequest::Hashes { file, page } => match self.source(peer, file, None).await {
                 None => DataReply::NotOffered,
                 Some(source) => source
                     .1
@@ -919,7 +972,7 @@ impl Shared {
                 index,
                 received,
             } => {
-                let Some(source) = self.source(peer, file, Some(received)) else {
+                let Some(source) = self.source(peer, file, Some(received)).await else {
                     return DataReply::NotOffered;
                 };
                 let read = move || source.0.read_chunk(&source.1, index as usize);
@@ -932,9 +985,25 @@ impl Shared {
         }
     }
 
-    /// Find a file that a peer requests from us, and note how much of it it has.
-    /// Whether we have a file is nobody's business unless we have offered it.
-    fn source(
+    /// Find a file that a peer requests from us. Whether we have one is nobody's
+    /// business unless it is offered or shared.
+    async fn source(
+        &self,
+        peer: PeerId,
+        file: ContentId,
+        received: Option<u64>,
+    ) -> Option<Arc<(SourceFile, ChunkHashes)>> {
+        if let Some(offered) = self.offered_source(peer, file, received) {
+            return Some(offered);
+        }
+        let source = self.index.get(file)?.source.clone();
+        // A file is not shared any more once it is changed, even where it is not
+        let find = blocking(move || Ok(source.0.is_current().then_some(source)));
+        find.await.ok()?
+    }
+
+    /// Find a file that we have offered to a peer, and note how much of it it has
+    fn offered_source(
         &self,
         peer: PeerId,
         file: ContentId,
@@ -986,7 +1055,7 @@ impl Shared {
         let same = |entry: &&mut Entry| entry.is_receiving() && entry.file == Some(offer.file);
         if let Some(entry) = entries.by_id.values_mut().find(same) {
             if entry.peer != peer {
-                return refuse(channel, "another peer is sending this file already");
+                return refuse(channel, "the receiver is getting this file already");
             }
             if entry.transfer.state.has_ended() {
                 // It takes a moment to clean up after that
@@ -1020,6 +1089,7 @@ impl Shared {
             id: 0,
             direction: Direction::Receiving,
             peer: peer.to_string(),
+            sources: None,
             name: offer.name.clone(),
             size: offer.size,
             done: 0,
@@ -1040,9 +1110,10 @@ impl Shared {
         }
         let incoming = Incoming {
             id,
-            peer,
+            peers: vec![peer],
             offer,
             channel: Some(channel),
+            wanted: None,
             events: Events(events),
         };
         entries.spawn(id, self.clone().receive(incoming, accepted));
@@ -1076,18 +1147,26 @@ impl Shared {
         let (reply, state) = match result {
             Ok(path) => {
                 info!("Received {}", path.display());
+                let state = match incoming.wanted.take() {
+                    Some(wanted) => match self.share_received(wanted, path.clone()).await {
+                        Ok(()) => TransferState::Done,
+                        Err(e) => failed(&format!("it was received, but cannot be shared: {e}")),
+                    },
+                    None => TransferState::Done,
+                };
                 self.update(incoming.id, |transfer| {
                     transfer.done = transfer.size;
                     transfer.path = Some(path);
                 });
-                (OfferReply::Received, TransferState::Done)
+                (OfferReply::Received, state)
             }
             // The state is set already, so this one is not used
             Err(Failure::Stopped(stop)) => (stop.reply(), TransferState::Cancelled),
-            Err(Failure::Offered(_) | Failure::Interrupted(_)) => (
+            Err(Failure::Offered(_)) => (
                 OfferReply::Interrupted,
-                failed("the sender did not come back"),
+                failed("the file was offered again"),
             ),
+            Err(Failure::Interrupted(error)) => (OfferReply::Interrupted, failed(&error)),
             Err(Failure::Failed(error)) => (OfferReply::Refused(error.clone()), failed(&error)),
             Err(Failure::Storage(error)) => (
                 OfferReply::Refused(STORAGE_FAILED.into()),
@@ -1131,9 +1210,15 @@ impl Shared {
         loop {
             match self.download(incoming).await {
                 Err(Failure::Offered(channel)) => incoming.channel = Some(channel),
+                // Others can still have a file if what we got was not usable
+                Err(Failure::Interrupted(error) | Failure::Failed(error))
+                    if incoming.wanted.is_some() =>
+                {
+                    info!("Getting {} was interrupted: {error}", incoming.offer.name);
+                    self.find_other_peers(incoming, error).await?;
+                }
                 Err(Failure::Interrupted(error)) => {
-                    let Offer { name, .. } = &incoming.offer;
-                    info!("Receiving {name} was interrupted: {error}");
+                    info!("Receiving {} was interrupted: {error}", incoming.offer.name);
                     self.wait_for_sender(incoming).await?;
                 }
                 result => return result,
@@ -1197,17 +1282,28 @@ impl Shared {
         }
     }
 
+    /// Returns where the file is
     async fn download(self: &Arc<Self>, incoming: &mut Incoming) -> Result<PathBuf, Failure> {
+        let id = incoming.id;
+        let _slot = incoming.events.or(self.take_slot(id)).await?;
+        self.confirm(incoming).await?;
         let Incoming {
-            id,
-            peer,
+            peers,
             offer,
+            wanted,
             events,
             ..
         } = incoming;
-        let (id, peer) = (*id, *peer);
-        let _slot = events.or(self.take_slot(id)).await?;
-        let hashes = events.or(self.fetch_hashes(peer, offer)).await??;
+        let (network, mut unused) = (self.network.clone(), HashSet::new());
+        let confirmed = wanted.as_ref().and_then(|wanted| wanted.confirmed.as_ref());
+        let hashes = match confirmed {
+            Some((_, hashes)) => hashes.clone(),
+            None => {
+                let peers = peers.clone();
+                let mut sources = Sources::new(network.clone(), offer.file, peers, &mut unused);
+                events.or(sources.hashes(|_| offer.size)).await??
+            }
+        };
         let (downloads, progress) = (self.downloads.clone(), self.progress(id));
         let open = blocking(move || PartialFile::open(downloads, hashes, progress)).await;
         // It also fails because of these
@@ -1218,31 +1314,68 @@ impl Shared {
         for index in &missing {
             done -= partial.hashes().chunk_size(*index).unwrap_or_default() as u64;
         }
-        let mut missing = missing.into_iter();
-        let mut chunks = FuturesUnordered::new();
+        // Not before this, as it takes long to check a large file that we have in part
+        let now = Instant::now();
+        let mut deadline = now + RETRY_FOR;
+        // A file that is offered can only come from the one who offers it
+        let (from, bad, mut retries) = match wanted {
+            Some(wanted) => {
+                wanted.started = now;
+                // What was there before is no progress
+                wanted.retries.done = done;
+                deadline = now + wanted.retries.remaining();
+                let retries = Some((&mut wanted.retries, &mut wanted.started));
+                (Some(&wanted.from), &mut wanted.bad, retries)
+            }
+            None => (None, &mut unused, None),
+        };
+        let sources = Sources::new(network, offer.file, peers.clone(), bad);
+        let mut chunks = Chunks::new(sources, missing);
+        let more_peers = async || match from {
+            Some(from) => self.more_peers(offer.file, from).await,
+            None => std::future::pending().await,
+        };
+        let mut found_more = pin!(more_peers());
         loop {
             self.update(id, |transfer| {
                 transfer.done = done;
                 transfer.state = TransferState::Active;
+                if let Some(count) = &mut transfer.sources {
+                    *count = chunks.sources.peers().len();
+                }
             });
-            while chunks.len() < CHUNKS_AT_ONCE
-                && let Some(index) = missing.next()
-            {
-                let request = DataRequest::Chunk {
-                    file: offer.file,
-                    index: index as u32,
-                    received: done,
-                };
-                chunks.push(async move { (index, self.fetch(peer, request).await) });
-            }
-            let Some((index, chunk)) = events.or(chunks.next()).await? else {
-                break;
+            let next = async {
+                tokio::select! {
+                    chunk = chunks.next(partial.hashes(), done) => Either::Left(chunk),
+                    found = &mut found_more => Either::Right(found),
+                }
             };
-            let chunk = chunk?;
-            if !partial.hashes().matches(index, &chunk) {
-                return Err(Failure::Failed("the sender sent wrong data".into()));
-            }
+            // There can always be another peer that does not send anything either
+            let next = tokio::time::timeout_at(deadline, next);
+            let next = events.or(next).await?;
+            let too_long = |_| Failure::Interrupted(TOO_LONG.into());
+            let (index, chunk) = match next.map_err(too_long)? {
+                Either::Left(chunk) => match chunk? {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+                Either::Right(found) => {
+                    for (peer, file) in found {
+                        if file.details.size == offer.size {
+                            chunks.sources.add(peer);
+                        }
+                    }
+                    found_more.set(more_peers());
+                    continue;
+                }
+            };
+            let now = Instant::now();
+            deadline = now + RETRY_FOR;
             done += chunk.len() as u64;
+            if let Some((retries, started)) = &mut retries {
+                retries.advance(done);
+                **started = now;
+            }
             let write = blocking(move || partial.write(index, &chunk).map(|()| partial));
             partial = write.await?;
         }
@@ -1255,11 +1388,11 @@ impl Shared {
         }
         let (shared, name) = (self.clone(), offer.name.clone());
         let finish = blocking(move || {
-            let path = partial.finish(&name)?;
+            let received = partial.finish(&name)?;
             // Also if the node is being stopped and nobody waits for this any more.
             // Otherwise the file would be received again.
             shared.entries().record(id, &OfferReply::Received);
-            Ok(path)
+            Ok(received)
         });
         Ok(finish.await?)
     }
@@ -1272,32 +1405,6 @@ impl Shared {
         };
         entry.finishing = !entry.transfer.state.has_ended();
         entry.finishing
-    }
-
-    async fn fetch_hashes(&self, peer: PeerId, offer: &Offer) -> Result<ChunkHashes, Failure> {
-        let mut pages = Vec::new();
-        for page in 0..ChunkHashes::page_count(offer.size) {
-            let request = DataRequest::Hashes {
-                file: offer.file,
-                page: page as u32,
-            };
-            pages.push(self.fetch(peer, request).await?);
-        }
-        ChunkHashes::from_pages(offer.size, &pages)
-            .filter(|hashes| hashes.id() == offer.file)
-            .ok_or_else(|| Failure::Failed("the sender sent wrong hashes".into()))
-    }
-
-    async fn fetch(&self, peer: PeerId, request: DataRequest) -> Result<Vec<u8>, Failure> {
-        match self.network.request_data(peer, request).await? {
-            DataReply::Data(data) => Ok(data),
-            DataReply::NotOffered => {
-                let error = "the sender does not offer the file any more";
-                Err(Failure::Interrupted(error.into()))
-            }
-            DataReply::Refused(reason) => Err(Failure::Failed(printable(&reason))),
-            DataReply::Withdrawn => Err(Failure::Failed("the sender sent a wrong reply".into())),
-        }
     }
 }
 
@@ -1349,6 +1456,16 @@ mod tests {
         assert!(waited > RETRY_FOR / 2 && waited <= RETRY_FOR + MAX_RETRY_DELAY);
 
         // One long attempt that leads nowhere is enough
+        let mut retries = Retries::default();
+        assert_eq!(retries.remaining(), RETRY_FOR);
+        retries.wasted = RETRY_FOR / 2;
+        assert_eq!(retries.remaining(), RETRY_FOR / 2);
+        retries.wasted = RETRY_FOR;
+        assert!(retries.remaining() > second);
+        // What is wasted after something has arrived counts as well
+        retries.advance(1);
+        assert_eq!(retries.remaining(), RETRY_FOR);
+        assert_eq!(retries.next(1, 2 * RETRY_FOR), None);
         assert_eq!(Retries::default().next(0, 2 * RETRY_FOR), None);
         assert!(Retries::default().next(1, 2 * RETRY_FOR).is_some());
     }
@@ -1363,6 +1480,7 @@ mod tests {
             id: 0,
             direction,
             peer: String::new(),
+            sources: None,
             name: "a.txt".into(),
             size: 0,
             done: 0,
@@ -1383,6 +1501,29 @@ mod tests {
         let json = serde_json::to_string(&transfer).unwrap();
         let shown: Transfer = serde_json::from_str(&json).unwrap();
         assert_eq!(shown.path, Some("/x/\u{fffd}/a.txt".into()));
+    }
+
+    #[test]
+    fn only_so_many_ended_transfers_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = open_entries(dir.path());
+        let add = |entries: &mut Entries, state| {
+            let transfer = transfer(Direction::Sending, state);
+            entries.add(transfer, PeerId::random(), 0).unwrap()
+        };
+        let waiting = add(&mut entries, TransferState::Waiting);
+        // Many can end at the same time
+        for _ in 0..MAX_ENDED + 20 {
+            add(&mut entries, TransferState::Active);
+        }
+        for entry in entries.by_id.values_mut().skip(1) {
+            entry.transfer.state = TransferState::Done;
+        }
+        let last = add(&mut entries, TransferState::Done);
+        assert_eq!(entries.by_id.len(), 1 + MAX_ENDED);
+        for id in [waiting, last - 1, last] {
+            assert!(entries.by_id.contains_key(&id), "{id}");
+        }
     }
 
     #[test]

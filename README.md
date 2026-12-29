@@ -4,15 +4,16 @@ Cipherstreams is a secure P2P file sharing application built with Rust and **lib
 
 ## Project Status
 
-**Work in progress.** Nodes can [send and receive individual files](#send-and-receive-files)
-and resume interrupted transfers. Each download has one sender.
+**Work in progress.** You can [send a file to one peer](#send-and-receive-files)
+or [share files with anyone who connects](#share-and-find-files). Downloads
+can use several peers at once and resume after an interruption.
 
 Working today:
 
 - mDNS Discovery: Automatic local network peer discovery and connection
 - Kademlia DHT: Global peer routing and distributed hash table connectivity
 - Gossipsub Messaging: Topic-based publish-subscribe communication
-- Request-Response: File offers and requests for missing chunks
+- Request-Response: File offers, searches and requests for missing chunks
 - Identify Protocol: Peer identification and capability discovery
 - Secure Transport: TCP + Noise encryption + Yamux multiplexing
 - File integrity: Both peers verify each chunk with SHA-256
@@ -40,7 +41,7 @@ Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**,
 
 ### File Transfer
 
-- The receiver decides which files to accept.
+- For files sent with `send`, the receiver decides which offers to accept.
 - The sender hashes the file in 1 MiB chunks. It refuses to send a chunk
   if its contents have changed since hashing.
 - The receiver verifies each chunk before saving it. On resume, it checks
@@ -51,7 +52,6 @@ Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**,
 ### Clean Architecture
 - Domain-Driven Design: Clear separation between business logic and infrastructure
 - Async-First: Built on Tokio for high-performance concurrent operations  
-- Modular Design: Extensible architecture with repository pattern and dependency injection
 - Testing: Unit tests plus tests that run real nodes, see [Comprehensive Testing](#comprehensive-testing)
 
 ##  Network Architecture
@@ -157,6 +157,66 @@ download directories and accept the offer again if prompted. The receiver keeps
 partial files in `.cipherstream-partial` inside the download directory
 and cleans them up after seven days of inactivity.
 
+### Share and Find Files
+
+**Any peer that connects to your node can find and download files you
+share without asking you.** To offer a file to just one peer, use
+[`send`](#send-and-receive-files).
+
+With the node running, share one or more files from another terminal.
+
+```bash
+cargo run -- share notes.txt photo.jpg
+cargo run -- shared
+```
+
+`share` prints a `get` command with the ID of each file. The files stay
+where they are. Each file stays shared until you change, remove or
+unshare it, even if you restart the node with the same data directory.
+
+`shared` lists the files you share and marks any that have changed or
+been removed. Run `share` again to share a changed file. To stop sharing
+a file, use `cargo run -- unshare notes.txt` or give its file ID in
+place of the path.
+
+If you share an identical copy at another path, it replaces the earlier
+entry in the list without changing either file. Sharing a changed file
+again replaces the previous entry for that path.
+
+On another node, run `cargo run -- search` to see what peers share.
+To narrow the search, give part of a file name in upper or lower case.
+
+```bash
+cargo run -- search notes
+cargo run -- search notes --from /ip4/192.0.2.1/tcp/8000
+```
+
+`search` asks connected CipherStream peers and peers discovered on the
+local network. It does not search the public DHT for files. Each peer
+returns up to 256 matches, so try more of the name if a file is missing.
+
+Run `cargo run -- get <ID>` with the file ID from `search` or `share`.
+To ask additional peers, add `--from <PEER>` to `search` or `get` once
+per peer. Replace the example address with a peer ID or reachable address.
+If a peer you name does not answer the initial search, the command fails.
+
+`get` downloads from all peers it finds that share the same contents,
+even under different names. It requests chunks from several peers at
+once and verifies each chunk before saving it. If a peer disconnects
+or sends bad data, `get` asks other peers for the missing chunks.
+
+If all sources disappear, `get` looks for peers and continues when one
+becomes available. It gives up after about five minutes without progress.
+Run the same command again to reuse the verified chunks in the download
+directory. **Pressing Ctrl-C in the `get` terminal cancels the download
+and discards the partial file.**
+
+By default, `get` does not share the download. To share the completed
+file with anyone who connects, run `cargo run -- get <ID> --share`.
+The publisher signs the file ID, name and size. Your node passes on
+that signed record, so other peers still see the original publisher's
+peer ID.
+
 ### Interactive Mode
 
 Run `cargo run -- ui` in another terminal to watch a running node. To start
@@ -166,8 +226,9 @@ or `cargo run -- start -i`.
 Your peer ID and listening addresses appear at the top. The peer list
 shows local peers and connected CipherStream peers. The transfer list
 shows the file name, size, progress and status of each active or recent
-transfer. Active transfers also show their speed. In a short terminal,
-you see one list at a time.
+transfer. Active transfers also show their speed. For `get`, you can see
+the publisher and how many peers you are downloading from. In a short
+terminal, you see one list at a time.
 
 | Key | Action |
 | --- | --- |
@@ -297,6 +358,8 @@ async fn protect_file() -> DomainResult<()> {
 
 ## Comprehensive Testing
 
+See [Test coverage](tests/TEST_COVERAGE.md) for what each test file checks.
+
 ```bash
 # Includes tests that start real nodes as separate processes
 cargo test
@@ -309,7 +372,6 @@ cargo test
 
 Run `cargo bench` to measure the codec and hashing on your machine.
 
-## Development Status
 ## Logging & Diagnostics
 
 `start` writes logs to the console and to `<data-dir>/logs`.
@@ -333,13 +395,7 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - Run flamegraph: `cargo flamegraph -- cargo run -- start --port 8000`
 - Criterion benches: `cargo bench` (see `benches/codec_bench.rs` and `benches/hash_bench.rs`)
 
-## Persistence Backend
-
-- Default backend: in-memory repositories.
-- Enable sled durable backend by setting:
-  - `CIPHERSTREAM_REPO_BACKEND=sled`
-  - Optional path: `CIPHERSTREAM_DB_PATH=".cipherstream_db"` (default value)
-- Startup fails if the database cannot be opened, for example because another node is using it.
+## Development Status
 
 ### Completed Features
 
@@ -353,7 +409,9 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 
 #### File Transfers
 - Send files by peer ID or address and accept or refuse incoming offers
-- Track progress and cancel transfers on either node
+- Index shared files and save their signed metadata and chunk hashes in `<data-dir>/shared`
+- Search by name and download the same file from several peers at once
+- Track progress and cancel transfers
 - Resume interrupted transfers using verified chunks
 
 ####  Security & Cryptography
@@ -363,7 +421,6 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 
 #### Core Architecture
 - **Domain-Driven Design**: Clean separation of concerns
-- **Repository Pattern**: Data persistence abstraction
 - **Event-Driven Architecture**: Pub/sub domain events
 - **Async/Await**: Tokio-based high-performance I/O
 - **Configuration Management**: Environment-based configuration
@@ -374,12 +431,10 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 #### File Transfers
 - Send and receive directories
 
-###  **Future Enhancements**
+### Future Enhancements
 
-#### Performance Optimizations
-- **Connection Pooling**: Persistent peer connections for repeated transfers
-- **Multi-peer Distribution**: Swarming downloads from multiple sources
-- **Advanced Features**: File indexing, metadata storage, directory sync
+- Pool connections for repeated transfers
+- Keep folders in sync between nodes
 
 ##  Dependencies & Technology Stack
 
@@ -388,8 +443,8 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - Networking: `libp2p`
 - Async runtime: `tokio`
 - Cryptography: `ring`
-- Serialization: `serde` with `postcard` (wire protocol) and `serde_json` (storage)
-- Storage: `sled` (optional backend)
+- Serialization: `serde` with `postcard` for file transfers, the index and transfer history,
+  and `serde_json` for commands to the running node
 - CLI: `clap`
 - Logging: `tracing`
 
