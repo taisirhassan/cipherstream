@@ -1,8 +1,8 @@
 //! What the interactive mode shows, and what its keys do.
 
 use cipherstream::{
+    DomainResult,
     control::Snapshot,
-    core::traits::DomainResult,
     file_transfer::{Transfer, TransferState},
     infrastructure::network::PeerStatus,
 };

@@ -3,13 +3,9 @@
 //! Each one is kept in a file of its own in the data directory, together with its
 //! hashes. So nothing has to be read again when the node is restarted.
 
-use super::files::{ChunkHashes, SourceFile, check_name, create_private_dir};
-use super::types::{ContentId, MAX_FILE_SIZE, MAX_RESULTS, Query};
+use super::files::{ChunkHashes, SourceFile, create_private_dir};
 use crate::infrastructure::data_dir::DataDir;
-use libp2p::{
-    PeerId,
-    identity::{Keypair, PublicKey},
-};
+use crate::protocol::{ContentId, MAX_RESULTS, Query, SharedFile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -19,60 +15,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::warn;
 
 pub const DIR_NAME: &str = "shared";
-
-/// What somebody says about a file, signed by them. Others can pass it on along
-/// with the file, and it is still certain who has published it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SharedFile {
-    pub file: ContentId,
-    pub name: String,
-    pub size: u64,
-    public_key: Vec<u8>,
-    signature: Vec<u8>,
-}
-
-impl SharedFile {
-    pub fn new(key: &Keypair, file: ContentId, name: String, size: u64) -> io::Result<Self> {
-        check_name(&name).map_err(io::Error::other)?;
-        let mut shared = Self {
-            file,
-            name,
-            size,
-            public_key: key.public().encode_protobuf(),
-            signature: Vec::new(),
-        };
-        shared.signature = key.sign(&shared.message()?).map_err(io::Error::other)?;
-        Ok(shared)
-    }
-
-    /// What is signed
-    fn message(&self) -> io::Result<Vec<u8>> {
-        let details = (
-            "cipherstream shared file",
-            &self.file,
-            &self.name,
-            self.size,
-        );
-        postcard::to_allocvec(&details).map_err(io::Error::other)
-    }
-
-    /// Who has published the file, or nothing if this is not valid
-    pub fn publisher(&self) -> Option<PeerId> {
-        if check_name(&self.name).is_err() || self.size > MAX_FILE_SIZE {
-            return None;
-        }
-        let key = PublicKey::try_decode_protobuf(&self.public_key).ok()?;
-        let is_valid = key.verify(&self.message().ok()?, &self.signature);
-        is_valid.then(|| key.to_peer_id())
-    }
-
-    pub fn matches(&self, query: &Query) -> bool {
-        match query {
-            Query::Name(text) => self.name.to_lowercase().contains(&text.to_lowercase()),
-            Query::File(file) => self.file == *file,
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 pub struct IndexedFile {
@@ -216,6 +158,7 @@ fn read(path: &Path, id: ContentId) -> io::Result<IndexedFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libp2p::identity::Keypair;
     use std::path::PathBuf;
 
     fn indexed(key: &Keypair, path: PathBuf) -> IndexedFile {
@@ -230,40 +173,6 @@ mod tests {
 
     fn names(files: Vec<SharedFile>) -> Vec<String> {
         files.into_iter().map(|file| file.name).collect()
-    }
-
-    #[test]
-    fn what_a_publisher_says_cannot_be_changed() {
-        let key = Keypair::generate_ed25519();
-        let file = ContentId([1; 32]);
-        let shared = SharedFile::new(&key, file, "a.txt".into(), 5).unwrap();
-        assert_eq!(shared.publisher(), Some(key.public().to_peer_id()));
-
-        let other_key = Keypair::generate_ed25519().public().encode_protobuf();
-        for changed in [
-            SharedFile {
-                name: "b.txt".into(),
-                ..shared.clone()
-            },
-            SharedFile {
-                size: 6,
-                ..shared.clone()
-            },
-            SharedFile {
-                file: ContentId([2; 32]),
-                ..shared.clone()
-            },
-            SharedFile {
-                public_key: other_key,
-                ..shared.clone()
-            },
-        ] {
-            assert_eq!(changed.publisher(), None);
-        }
-        // Even if it is signed
-        assert!(SharedFile::new(&key, file, "../a.txt".into(), 5).is_err());
-        let too_large = SharedFile::new(&key, file, "a.txt".into(), MAX_FILE_SIZE + 1);
-        assert_eq!(too_large.unwrap().publisher(), None);
     }
 
     #[test]

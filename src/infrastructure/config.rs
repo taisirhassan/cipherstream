@@ -1,6 +1,6 @@
-use crate::core::traits::{Configuration, DomainResult};
+use crate::core::DomainResult;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Public IPFS bootstrap nodes, used to join the global Kademlia DHT.
 const DEFAULT_BOOTSTRAP_PEERS: [&str; 4] = [
@@ -88,20 +88,6 @@ impl AppConfig {
         }
 
         Ok(())
-    }
-}
-
-impl Configuration for AppConfig {
-    fn get_data_directory(&self) -> &Path {
-        &self.data_directory
-    }
-
-    fn get_download_directory(&self) -> &Path {
-        &self.download_directory
-    }
-
-    fn get_default_port(&self) -> u16 {
-        self.default_port
     }
 }
 

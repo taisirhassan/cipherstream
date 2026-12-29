@@ -3,17 +3,18 @@
 //! The node listens on a loopback port. It writes the port to a file in its data
 //! directory, together with a token that proves that a client can read that file.
 //! The client sends one line of JSON, and the node answers with one. After
-//! [`Request::Send`] and [`Request::Get`], more lines follow that report the
-//! progress. The answer to [`Request::Watch`] is a [`Snapshot`], followed by another
-//! one after each change. [`Request::Share`] is answered with `null` now and then
-//! until it is done.
+//! `Request::Send` and `Request::Get`, more lines follow that report the progress.
+//! The answer to `Request::Watch` is a [`Snapshot`], followed by another one after
+//! each change. `Request::Share` is answered with `null` now and then until it is
+//! done.
 
-use crate::core::{crypto, traits::DomainResult};
-use crate::file_transfer::{ContentId, Folder, FoundFile, OwnFile, Query, Transfer, Transfers};
+use crate::core::{DomainResult, crypto};
+use crate::file_transfer::{Folder, FoundFile, OwnFile, Transfer, Transfers};
 use crate::infrastructure::{
     data_dir::DataDir,
     network::{LibP2pNetworkService, NodeStatus, PeerStatus, parse_peer},
 };
+use crate::protocol::{ContentId, Query};
 use futures::future::BoxFuture;
 use libp2p::Multiaddr;
 use ring::digest::{SHA256, digest};
@@ -658,7 +659,7 @@ impl Replies {
 mod tests {
     use super::*;
     use crate::file_transfer::{AcceptPolicy, TransferState};
-    use crate::infrastructure::{AppConfig, InMemoryEventPublisher};
+    use crate::infrastructure::AppConfig;
     use crate::node::Node;
     use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -672,9 +673,8 @@ mod tests {
         };
         config.network.bootstrap_peers.clear();
         config.network.local_discovery = false;
-        let publisher = Arc::new(InMemoryEventPublisher::new());
         let dir = DataDir::open(dir).unwrap();
-        Node::start(Arc::new(config), publisher, dir, AcceptPolicy::default())
+        Node::start(Arc::new(config), dir, AcceptPolicy::default())
             .await
             .unwrap()
     }
