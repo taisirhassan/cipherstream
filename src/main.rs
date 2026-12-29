@@ -1,4 +1,5 @@
 mod console;
+mod ui;
 
 use clap::{Parser, Subcommand};
 use console::Progress;
@@ -77,7 +78,15 @@ enum Commands {
         /// directory]
         #[arg(long, value_name = "DIR")]
         download_dir: Option<PathBuf>,
+
+        /// Show peers and transfers, as "ui" does, rather than the log. The node
+        /// stops when this is closed.
+        #[arg(short, long)]
+        interactive: bool,
     },
+    /// Watch and control the running node in a live view. It goes on running when
+    /// this is closed. Meanwhile it asks about files that it would refuse.
+    Ui,
     /// Show the peer ID and addresses of the running node
     Status,
     /// Send a file to a peer, continuing where it stopped if it was interrupted
@@ -128,10 +137,11 @@ enum Commands {
     },
 }
 
-/// Log a node to standard output, and to files in `log_dir`.
+/// Log a node to files in `log_dir`, and unless there is something else in the
+/// terminal, to standard output.
 ///
 /// Returns a WorkerGuard that must be kept alive for logs to be written
-fn init_node_logging(log_dir: &Path, quiet: bool) -> DomainResult<WorkerGuard> {
+fn init_node_logging(log_dir: &Path, quiet: bool, console: bool) -> DomainResult<WorkerGuard> {
     const FILE_PREFIX: &str = "cipherstream_node";
 
     // File rotation policy
@@ -166,7 +176,7 @@ fn init_node_logging(log_dir: &Path, quiet: bool) -> DomainResult<WorkerGuard> {
 
     tracing_subscriber::registry()
         .with(log_filter(quiet, "info"))
-        .with(console_layer(BoxMakeWriter::new(std::io::stdout)))
+        .with(console.then(|| console_layer(BoxMakeWriter::new(std::io::stdout))))
         .with(file_layer)
         .init();
 
@@ -220,6 +230,18 @@ async fn send_file(data_dir: &Path, file: &Path, peer: String) -> DomainResult<(
     console::report_sent(&end?)
 }
 
+/// Returns when the system asks this program to end, such as `kill` does
+async fn terminated() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate())?.recv().await;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::future::pending().await
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
@@ -236,7 +258,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
         .data_dir
         .unwrap_or_else(|| AppConfig::default().data_directory);
 
-    if !matches!(cli.command, Commands::Start { .. }) {
+    if !matches!(cli.command, Commands::Start { .. } | Commands::Ui) {
         init_command_logging(cli.quiet);
     }
 
@@ -247,12 +269,16 @@ async fn run(cli: Cli) -> DomainResult<()> {
             accept_from,
             accept_all,
             download_dir,
+            interactive,
         } => {
+            if interactive {
+                ui::check_terminal()?;
+            }
             // First, as everything else would write to the files of another node
             // that is already running
             let dir = DataDir::open(&data_dir)?;
             // This guard needs to stay in scope, otherwise logs stop writing.
-            let _guard = init_node_logging(&data_dir.join("logs"), cli.quiet)?;
+            let _guard = init_node_logging(&data_dir.join("logs"), cli.quiet, !interactive)?;
             info!("Starting node on port {}...", port);
 
             // Create application configuration
@@ -276,9 +302,9 @@ async fn run(cli: Cli) -> DomainResult<()> {
             let policy = AcceptPolicy {
                 everyone: accept_all,
                 peers: accept_from.into_iter().collect(),
-                ask: console::can_ask(),
+                ask: interactive || console::can_ask(),
             };
-            let ask = policy.ask;
+            let ask = policy.ask && !interactive;
             let config = app_service.config.clone();
             let node = Node::start(config, event_publisher, dir, policy).await?;
             info!("Node started on port {}", port);
@@ -286,10 +312,17 @@ async fn run(cli: Cli) -> DomainResult<()> {
             // Returning, rather than being killed, flushes the log file
             tokio::select! {
                 result = tokio::signal::ctrl_c() => result?,
+                result = terminated() => result?,
                 () = console::ask_about_files(node.transfers()), if ask => {}
+                result = ui::run(&data_dir, true), if interactive => result?,
             }
             info!("Shutting down");
         }
+        // Returning also restores the terminal
+        Commands::Ui => tokio::select! {
+            result = terminated() => result?,
+            result = ui::run(&data_dir, false) => result?,
+        },
         Commands::Status => {
             let status = control::status(&data_dir).await?;
             println!("Peer ID: {}", status.peer_id);

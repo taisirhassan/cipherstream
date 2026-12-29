@@ -134,8 +134,8 @@ with the receiver's peer ID or a reachable address from its `status` output.
 cargo run -- send notes.txt --to /ip4/192.0.2.1/tcp/8000
 ```
 
-The receiver's `start` terminal shows the sender, file name, size and
-transfer ID. For offer 12, type `y 12` to accept or `n 12` to refuse.
+With plain `start`, the receiver's terminal shows the sender, file name,
+size and transfer ID. For offer 12, type `y 12` to accept or `n 12` to refuse.
 The ID keeps your answer tied to that file if another offer arrives.
 You can also run `cargo run -- accept 12` or `cargo run -- refuse 12`
 in another terminal on the receiver.
@@ -147,7 +147,8 @@ run `cargo run -- transfers` to see active and recent transfers. Use
 Files go to `<data-dir>/downloads` by default. On the receiver, pass
 `--download-dir <DIR>` to `start` to change it. Add `--accept-from <PEER_ID>`
 once per trusted sender or `--accept-all` to accept files from anyone.
-Without a terminal, the node refuses all other offers.
+Without a terminal or an [interactive view](#interactive-mode), the node
+refuses all other offers.
 
 If the connection drops, the sender retries for about five minutes
 without progress. If retries stop or the sender restarts, run the same
@@ -155,6 +156,44 @@ without progress. If retries stop or the sender restarts, run the same
 download directories and accept the offer again if prompted. The receiver keeps
 partial files in `.cipherstream-partial` inside the download directory
 and cleans them up after seven days of inactivity.
+
+### Interactive Mode
+
+Run `cargo run -- ui` in another terminal to watch a running node. To start
+a new node with the same view, run `cargo run -- start --interactive`
+or `cargo run -- start -i`.
+
+Your peer ID and listening addresses appear at the top. The peer list
+shows local peers and connected CipherStream peers. The transfer list
+shows the file name, size, progress and status of each active or recent
+transfer. Active transfers also show their speed. In a short terminal,
+you see one list at a time.
+
+| Key | Action |
+| --- | --- |
+| Tab or Left/Right | Switch between peers and transfers |
+| Up/Down or `k`/`j` | Select a row |
+| Home/End | Select the first or last row |
+| Enter | Enlarge the details or return to the lists |
+| `p` | Show or hide other peers, including public DHT peers |
+| `o` | Connect by peer ID or address |
+| `s` | Send a file to the selected peer |
+| `a` / `r` | Accept or refuse the selected offer |
+| `c` | Cancel the selected transfer after confirmation |
+| `q` or Ctrl-C | Quit |
+
+To send a file, select a peer and press `s`. Type or paste the path, or
+drop the file into the terminal. Press Enter to send or Esc to go back.
+
+While the view is open, even a node started without a terminal asks about
+files it would otherwise refuse. Automatic acceptance still applies. The
+top line shows how many offers need an answer.
+
+Quitting `ui` leaves the node and its transfers running. Quitting
+`start -i` stops the node. Both ask before quitting if a request from
+the view is still pending, such as a connection attempt. `start -i` also
+asks if a transfer is unfinished. Press `y` to quit or `n` to stay.
+Pressing Ctrl-C a second time also confirms.
 
 ### Start Multiple Nodes for Testing
 
@@ -274,6 +313,7 @@ Run `cargo bench` to measure the codec and hashing on your machine.
 ## Logging & Diagnostics
 
 `start` writes logs to the console and to `<data-dir>/logs`.
+With `start --interactive`, logs go only to `<data-dir>/logs`.
 
 - Control log verbosity with env or CLI:
   - `CIPHERSTREAM_LOG_LEVEL=debug cargo run -- start --port 8000`
@@ -333,9 +373,6 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 
 #### File Transfers
 - Send and receive directories
-
-#### ** Enhanced User Interface** 
-- **Interactive Mode**: Real-time network status and peer monitoring
 
 ###  **Future Enhancements**
 

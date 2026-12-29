@@ -150,6 +150,8 @@ fn commands_use_the_running_node() {
 
     let error = run(first, &START).unwrap_err();
     assert!(error.contains("already running"), "{error}");
+    let error = run(first, &["ui"]).unwrap_err();
+    assert!(error.contains("needs a terminal"), "{error}");
 
     let status = run(second, &["status"]).unwrap();
     assert!(status.contains(&other_id), "{status}");

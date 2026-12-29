@@ -20,18 +20,21 @@ pub fn print_peers(peers: &[PeerStatus], all: bool) {
         println!("{:<52}  {:<13}  ADDRESS", "PEER ID", "STATUS");
     }
     for peer in &shown {
-        let status = match (peer.connected, peer.local) {
-            (true, _) => "connected",
-            (false, true) => "local network",
-            (false, false) => "disconnected",
-        };
         // Unknown if the peer connected to us
         let address = peer.addresses.first().map_or("-", String::as_str);
-        println!("{:<52}  {status:<13}  {address}", peer.id);
+        println!("{:<52}  {:<13}  {address}", peer.id, peer_state(peer));
     }
     let hidden = peers.len() - shown.len();
     if hidden > 0 {
-        println!("Not shown: {hidden} peers of the public DHT (use --all)");
+        println!("Not shown: {hidden} peers not known to run CipherStream (use --all)");
+    }
+}
+
+pub fn peer_state(peer: &PeerStatus) -> &'static str {
+    match (peer.connected, peer.local) {
+        (true, _) => "connected",
+        (false, true) => "local network",
+        (false, false) => "disconnected",
     }
 }
 
@@ -61,7 +64,7 @@ pub fn print_transfers(transfers: &[Transfer]) {
 }
 
 /// What a transfer is doing, or how it ended
-fn describe(transfer: &Transfer) -> String {
+pub fn describe(transfer: &Transfer) -> String {
     let sending = transfer.direction == Direction::Sending;
     match &transfer.state {
         TransferState::Preparing => "preparing".into(),
@@ -82,7 +85,7 @@ fn describe(transfer: &Transfer) -> String {
     }
 }
 
-fn percent(transfer: &Transfer) -> u64 {
+pub fn percent(transfer: &Transfer) -> u64 {
     match transfer.size {
         // Also a file that is empty is not there until it is
         0 if transfer.state == TransferState::Done => 100,
@@ -92,7 +95,7 @@ fn percent(transfer: &Transfer) -> u64 {
 }
 
 /// Format a number of bytes with three digits, as in "1.23 MB"
-fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
     let (mut size, mut unit) = (bytes as f64, 0);
     // From here on it would be rounded to 1000

@@ -16,7 +16,7 @@ use crate::infrastructure::data_dir::DataDir;
 use crate::infrastructure::network::{IncomingRequest, LibP2pNetworkService, RequestError};
 use futures::stream::{FuturesUnordered, StreamExt};
 use libp2p::{Multiaddr, PeerId, request_response::ResponseChannel};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
@@ -73,7 +73,8 @@ pub struct AcceptPolicy {
     pub everyone: bool,
     /// Accept everything from these peers
     pub peers: HashSet<PeerId>,
-    /// Let the user decide about the rest. Otherwise it is refused.
+    /// Let the user decide about the rest. Otherwise it is refused, unless there is
+    /// an [`Attendant`].
     pub ask: bool,
 }
 
@@ -122,7 +123,16 @@ pub struct Transfer {
     pub done: u64,
     pub state: TransferState,
     /// Where the file is. If we receive it, only known at the end.
+    #[serde(serialize_with = "serialize_lossy")]
     pub path: Option<PathBuf>,
+}
+
+/// Paths are only for users to read. One that is not valid Unicode must not be a
+/// reason to show nothing at all, which is what serde does about it.
+fn serialize_lossy<S: Serializer>(path: &Option<PathBuf>, to: S) -> Result<S::Ok, S::Error> {
+    path.as_ref()
+        .map(|path| path.to_string_lossy())
+        .serialize(to)
 }
 
 /// The transfers of a node, which end when this is dropped
@@ -145,6 +155,8 @@ struct Entries {
     /// The most recent offers that their senders have cancelled. The offer can
     /// arrive after that.
     withdrawn: VecDeque<(PeerId, OfferId)>,
+    /// How many [`Attendant`]s there are
+    attendants: usize,
     /// The service was dropped, so nothing may be started any more
     closed: bool,
 }
@@ -299,6 +311,16 @@ impl Drop for Slot {
     }
 }
 
+/// Somebody who can be asked about files until this is dropped, see
+/// [`Transfers::attend`]
+pub struct Attendant(Arc<Shared>);
+
+impl Drop for Attendant {
+    fn drop(&mut self) {
+        self.0.entries().attendants -= 1;
+    }
+}
+
 /// Decides when to try again to send a file, and when to give up
 #[derive(Default)]
 struct Retries {
@@ -417,6 +439,13 @@ impl Transfers {
         self.shared.changed.subscribe()
     }
 
+    /// Ask about files even if the policy is to refuse them, as somebody is looking
+    /// at the transfers. Questions that are open when that ends stay open.
+    pub fn attend(&self) -> Attendant {
+        self.shared.entries().attendants += 1;
+        Attendant(self.shared.clone())
+    }
+
     /// Accept or refuse a file that we are asked about
     pub fn answer(&self, id: u64, accept: bool) -> DomainResult<()> {
         let mut entries = self.shared.entries();
@@ -492,6 +521,7 @@ impl Entries {
             history,
             by_id: BTreeMap::new(),
             withdrawn: VecDeque::new(),
+            attendants: 0,
             closed: false,
         }
     }
@@ -975,7 +1005,7 @@ impl Shared {
         }
 
         let accepted = self.policy.everyone || self.policy.peers.contains(&peer);
-        if !accepted && !self.policy.ask {
+        if !accepted && !self.policy.ask && entries.attendants == 0 {
             return refuse(channel, "the receiver does not accept files from you");
         }
         let incoming = entries.by_id.values().filter(|entry| entry.is_receiving());
@@ -1339,6 +1369,20 @@ mod tests {
             state,
             path: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transfer_with_an_odd_path_can_be_shown() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::OsStr::from_bytes(b"/x/\xff/a.txt");
+        let transfer = Transfer {
+            path: Some(path.into()),
+            ..transfer(Direction::Receiving, TransferState::Done)
+        };
+        let json = serde_json::to_string(&transfer).unwrap();
+        let shown: Transfer = serde_json::from_str(&json).unwrap();
+        assert_eq!(shown.path, Some("/x/\u{fffd}/a.txt".into()));
     }
 
     #[test]

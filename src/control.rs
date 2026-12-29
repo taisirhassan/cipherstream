@@ -3,7 +3,8 @@
 //! The node listens on a loopback port. It writes the port to a file in its data
 //! directory, together with a token that proves that a client can read that file.
 //! The client sends one line of JSON, and the node answers with one. After
-//! [`Request::Send`], more lines follow that report the progress.
+//! [`Request::Send`], more lines follow that report the progress. The answer to
+//! [`Request::Watch`] is a [`Snapshot`], followed by another one after each change.
 
 use crate::core::{crypto, traits::DomainResult};
 use crate::file_transfer::{Transfer, Transfers};
@@ -19,7 +20,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take};
 use tokio::net::{
     TcpListener, TcpStream,
@@ -36,9 +37,9 @@ const MAX_REQUEST_SIZE: u64 = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 64;
 
-/// Clients that send a file stay until it has arrived, and must not keep out the
-/// others
-const MAX_SENDERS: usize = 32;
+/// Clients that send a file, or watch the node, stay for long. They must not keep
+/// out the others.
+const MAX_FOLLOWERS: usize = 32;
 
 /// Limits for what answers us, which is another program if the node was killed
 /// and its port has been taken since. Looking up and dialing a peer can take more
@@ -46,9 +47,12 @@ const MAX_SENDERS: usize = 32;
 const MAX_REPLY_SIZE: u64 = 16 * 1024 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How often a client that sends a file hears of it, at most and at least
+/// How often a client that stays hears from us, at most and at least
 const MIN_REPORT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often to look for changes that nothing tells us about, such as peers
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
@@ -59,6 +63,16 @@ enum Request {
     Transfers,
     Answer { id: u64, accept: bool },
     Cancel(u64),
+    Watch,
+}
+
+/// Everything there is to see about a running node
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub node: NodeStatus,
+    pub peers: Vec<PeerStatus>,
+    /// The oldest one first
+    pub transfers: Vec<Transfer>,
 }
 
 /// How to reach a running node
@@ -85,7 +99,7 @@ pub struct ControlServer {
 struct Services {
     network: Arc<LibP2pNetworkService>,
     transfers: Arc<Transfers>,
-    senders: Semaphore,
+    followers: Semaphore,
 }
 
 impl ControlServer {
@@ -106,7 +120,7 @@ impl ControlServer {
         let services = Services {
             network,
             transfers,
-            senders: Semaphore::new(MAX_SENDERS),
+            followers: Semaphore::new(MAX_FOLLOWERS),
         };
         let task = serve(listener, endpoint.token.into(), services.into());
         let task = tokio::spawn(task);
@@ -172,17 +186,27 @@ async fn answer(mut stream: TcpStream, token: &str, services: &Services) -> Doma
     let mut unexpected = [0];
     let mut hung_up = pin!(reader.read(&mut unexpected));
 
-    let Request::Send { path, peer } = message.request else {
-        // Nobody wants a peer to be looked up any more then
-        let result = tokio::select! {
-            result = handle(message.request, services) => result,
-            _ = hung_up => return Err("the client hung up".into()),
-        };
-        return write_reply(&mut writer, result).await;
+    let file = match message.request {
+        Request::Send { path, peer } => Some((path, peer)),
+        Request::Watch => None,
+        request => {
+            // Nobody wants a peer to be looked up any more then
+            let result = tokio::select! {
+                result = handle(request, services) => result,
+                _ = hung_up => return Err("the client hung up".into()),
+            };
+            return write_reply(&mut writer, result).await;
+        }
     };
-    let Ok(_permit) = services.senders.try_acquire() else {
-        let error = "Too many files are being sent by other commands";
+    let Ok(_permit) = services.followers.try_acquire() else {
+        let error = "Too many other commands are sending files or watching the node";
         return write_reply(&mut writer, Err(error.into())).await;
+    };
+    let Some((path, peer)) = file else {
+        return tokio::select! {
+            result = report_all(&mut writer, services) => result,
+            _ = hung_up => Ok(()),
+        };
     };
     let transfers = &services.transfers;
     let send = async { transfers.send(path, parse_peer(&peer)?).await };
@@ -229,7 +253,7 @@ async fn handle(request: Request, services: &Services) -> DomainResult<Value> {
             let peer = network.connect_to_peer(parse_peer(&peer)?).await?;
             serde_json::to_value(peer.to_string())?
         }
-        Request::Send { .. } => unreachable!("handled by the caller"),
+        Request::Send { .. } | Request::Watch => unreachable!("handled by the caller"),
         Request::Transfers => serde_json::to_value(transfers.list())?,
         Request::Answer { id, accept } => transfers.answer(id, accept)?.into(),
         Request::Cancel(id) => transfers.cancel(id)?.into(),
@@ -255,6 +279,53 @@ async fn report(
         tokio::time::sleep(MIN_REPORT_INTERVAL).await;
         // Either way it is time for the next report
         let _ = tokio::time::timeout(MAX_REPORT_INTERVAL, changes.changed()).await;
+    }
+}
+
+/// Report every change of the node until the client hangs up
+async fn report_all(
+    stream: &mut (impl AsyncWrite + Unpin),
+    services: &Services,
+) -> DomainResult<()> {
+    let Services {
+        network, transfers, ..
+    } = services;
+    // Whoever watches can also be asked
+    let _attendant = transfers.attend();
+    let mut changes = transfers.changes();
+    let mut reported: Option<(Snapshot, Instant)> = None;
+    loop {
+        changes.borrow_and_update();
+        let snapshot = Snapshot {
+            node: network.status().await?,
+            peers: network.peers().await?,
+            transfers: transfers.list(),
+        };
+        let is_news = reported
+            .as_ref()
+            .is_none_or(|(last, at)| *last != snapshot || at.elapsed() >= MAX_REPORT_INTERVAL);
+        if is_news {
+            write_reply(stream, Ok(serde_json::to_value(&snapshot)?)).await?;
+            reported = Some((snapshot, Instant::now()));
+        }
+        tokio::time::sleep(MIN_REPORT_INTERVAL).await;
+        let _ = tokio::time::timeout(WATCH_INTERVAL, changes.changed()).await;
+    }
+}
+
+/// Pass the state of the node that is running in `dir` to `report`, now and after
+/// each change. The node asks about files for as long as this runs, even if it
+/// refuses them otherwise. Returns why this has ended.
+pub async fn watch(dir: &Path, mut report: impl FnMut(Snapshot)) -> Box<dyn Error + Send + Sync> {
+    let mut replies = match Replies::to(dir, Request::Watch).await {
+        Ok(replies) => replies,
+        Err(e) => return e,
+    };
+    loop {
+        match next_reply(&mut replies.reader).await {
+            Ok(snapshot) => report(snapshot),
+            Err(e) => return e,
+        }
     }
 }
 
@@ -320,6 +391,15 @@ pub async fn send_file(
             return Ok(transfer);
         }
     }
+}
+
+/// Have the node that is running in `dir` send a file to a peer ID or an address.
+/// Returns the ID of the transfer once there is a connection. If this is dropped
+/// before it returns, the file is usually not sent, but the node can have started
+/// just then.
+pub async fn start_sending(dir: &Path, path: PathBuf, peer: String) -> DomainResult<u64> {
+    let id: Option<u64> = send(dir, Request::Send { path, peer }).await?;
+    Ok(id.ok_or("Cancelled")?)
 }
 
 /// Cancel a transfer, and return what to tell the user about that
@@ -412,7 +492,7 @@ impl Replies {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_transfer::AcceptPolicy;
+    use crate::file_transfer::{AcceptPolicy, TransferState};
     use crate::infrastructure::{AppConfig, InMemoryEventPublisher};
     use crate::node::Node;
     use futures::stream::{FuturesUnordered, StreamExt};
@@ -525,9 +605,9 @@ mod tests {
         };
 
         // One more than can wait at a time
-        let mut clients: FuturesUnordered<_> = (0..=MAX_SENDERS).map(|_| send()).collect();
+        let mut clients: FuturesUnordered<_> = (0..=MAX_FOLLOWERS).map(|_| send()).collect();
         let error = clients.next().await.unwrap();
-        assert!(error.contains("Too many files"), "{error}");
+        assert!(error.contains("Too many other commands"), "{error}");
         // The others do not keep out other commands
         assert!(transfers(dir.path()).await.unwrap().is_empty());
         cancel.close();
@@ -535,6 +615,79 @@ mod tests {
             assert_eq!(error, "Cancelled");
         }
         assert!(node.transfers().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whoever_watches_sees_changes_and_is_asked() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let node = start_node(first.path()).await;
+        let _other = start_node(second.path()).await;
+        let mut address = None;
+        wait_until(async || {
+            let status = status(first.path()).await.unwrap();
+            address = status.addresses.into_iter().next();
+            address.is_some()
+        })
+        .await;
+        let address = address.unwrap();
+        let file = second.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let send = async || start_sending(second.path(), file.clone(), address.clone()).await;
+        let state = async |id| {
+            let transfers = transfers(second.path()).await.unwrap();
+            let transfer = transfers.into_iter().find(|t| t.id == id);
+            transfer.unwrap().state
+        };
+
+        // Nobody is there to ask
+        let id = send().await.unwrap();
+        wait_until(async || matches!(state(id).await, TransferState::Refused(_))).await;
+
+        let (snapshots, mut latest) = tokio::sync::watch::channel(None);
+        let watching = watch(first.path(), |snapshot| {
+            snapshots.send_replace(Some(snapshot));
+        });
+        let watched = async {
+            latest.changed().await.unwrap();
+            let id = send().await.unwrap();
+            let is_asking = |snapshot: &Option<Snapshot>| {
+                let mut transfers = snapshot.iter().flat_map(|s| &s.transfers);
+                transfers.any(|t| t.state == TransferState::Asking)
+            };
+            let asked = tokio::time::timeout(Duration::from_secs(20), latest.wait_for(is_asking));
+            let snapshot = asked.await.unwrap().unwrap().clone().unwrap();
+            assert!(snapshot.peers.iter().any(|peer| peer.connected));
+            answer_offer(first.path(), snapshot.transfers[0].id, true)
+                .await
+                .unwrap();
+            wait_until(async || state(id).await == TransferState::Done).await;
+        };
+        tokio::select! {
+            error = watching => panic!("{error}"),
+            () = watched => {}
+        }
+
+        // Nobody is there again, as soon as the node has noticed that
+        wait_until(async || {
+            let id = send().await.unwrap();
+            let is_asked = || {
+                let transfers = node.transfers().list();
+                transfers.iter().any(|t| t.state == TransferState::Asking)
+            };
+            wait_until(async || is_asked() || state(id).await.has_ended()).await;
+            // This fails if it was refused
+            let cancelled = cancel_transfer(second.path(), id).await.is_ok();
+            wait_until(async || !is_asked()).await;
+            !cancelled
+        })
+        .await;
+
+        // This stops the node as soon as there is something to see
+        let mut node = Some(node);
+        let watching = watch(first.path(), |_| drop(node.take()));
+        let error = tokio::time::timeout(Duration::from_secs(20), watching).await;
+        let error = error.unwrap().to_string();
+        assert!(error.contains("stopped"), "{error}");
     }
 
     #[tokio::test]
