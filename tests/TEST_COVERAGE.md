@@ -53,11 +53,12 @@ view. `cargo test --locked --doc` compiles the Rust examples in the README.
 
 | Location | What it checks |
 | --- | --- |
-| `file_transfer/files.rs` | File IDs, chunk hashes, partial downloads, cleanup, file names and protection against overwrites. |
-| `file_transfer/index.rs` | Publisher signatures, searches, changes to shared files and reopening the index after a restart. |
+| `protocol/` | File names and publisher signatures. |
+| `file_transfer/files.rs` | File IDs, chunk hashes, partial downloads, cleanup and protection against overwrites. |
+| `file_transfer/index.rs` | Searches, changes to shared files and reopening the index after a restart. |
 | `file_transfer/fetch.rs` | How requests are split among simulated peers, limits on outstanding requests and recovery from slow, lost or incorrect replies. |
-| `file_transfer/service.rs`, `file_transfer/history.rs` | Retries, cancellation, time to answer offers and which answers and transfer IDs survive a restart. |
-| `infrastructure/`, `node.rs` | Configuration, identity, directory locking, network connections, request limits, messaging and event delivery. |
+| `file_transfer/service/`, `file_transfer/history.rs` | Retries, cancellation, time to answer offers and which answers and transfer IDs survive a restart. |
+| `infrastructure/`, `node.rs` | Configuration, identity, directory locking, network connections, request limits and messaging. |
 | `control.rs` | Commands to a running node, the control token, disconnected clients and updates to the interactive view. |
 | `console.rs`, `ui/` | Answers to offers, size formatting, keyboard actions, file paths, transfer speeds and what fits on screen. |
 | `core/crypto.rs` | Key generation, encryption, decryption, signatures and file hashing. |

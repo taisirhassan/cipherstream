@@ -6,10 +6,18 @@
 //!
 //! A file that is shared can be requested in the same way without an offer, by
 //! anybody. [`DataRequest::Search`] tells which ones there are.
+//!
+//! Both the network, which carries these messages, and the file transfers, which
+//! give them a meaning, build on this. It knows about neither of them.
 
-use super::codec::Message;
-use super::index::SharedFile;
+mod codec;
+mod shared_file;
+mod text;
+
+pub use codec::{Message, MessageCodec};
 use serde::{Deserialize, Serialize};
+pub use shared_file::SharedFile;
+pub(crate) use text::{check_name, printable};
 
 pub const OFFER_PROTOCOL: &str = "/cipherstream/offer/1.0.0";
 pub const DATA_PROTOCOL: &str = "/cipherstream/data/1.0.0";
@@ -23,9 +31,23 @@ pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 /// The most that a message without file data may take up
 const MAX_CONTROL_SIZE: usize = 4 * 1024;
 
+// How much the file transfers ask of a peer at a time. The network has to have
+// room for that.
+
+/// How many files are offered to a peer at a time. The others wait.
+pub(crate) const MAX_OFFERS: usize = 8;
+
+/// How many files are downloaded at a time. The others wait. All of them can be
+/// from the same peer if our user has asked for them.
+pub(crate) const MAX_DOWNLOADS: usize = 8;
+
+/// How many chunks of a file are requested from a peer at a time, so that the
+/// connection is busy while we wait for the next one
+pub(crate) const CHUNKS_AT_ONCE: usize = 4;
+
 /// Identifies the contents of a file, whatever its name is
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ContentId(pub(super) [u8; 32]);
+pub struct ContentId(pub(crate) [u8; 32]);
 
 impl ContentId {
     pub fn to_hex(&self) -> String {

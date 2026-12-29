@@ -1,15 +1,9 @@
-pub mod codec;
-pub(crate) mod fetch;
+mod fetch;
 pub mod files;
 mod history;
 mod index;
 pub mod service;
-pub mod types;
+mod transfer;
 
-pub use codec::MessageCodec;
-pub use index::SharedFile;
-pub use service::{
-    AcceptPolicy, Direction, Transfer, TransferState, Transfers,
-    sharing::{FoundFile, MAX_FOUND, OwnFile},
-};
-pub use types::{ContentId, DataReply, DataRequest, Offer, OfferId, OfferReply, Query};
+pub use service::{FoundFile, MAX_FOUND, OwnFile, Transfers};
+pub use transfer::{AcceptPolicy, Direction, Transfer, TransferState};

@@ -50,7 +50,6 @@ Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**,
   If `a.txt` exists, the new file becomes `a (1).txt`, and so on.
 
 ### Clean Architecture
-- Domain-Driven Design: Clear separation between business logic and infrastructure
 - Async-First: Built on Tokio for high-performance concurrent operations  
 - Testing: Unit tests plus tests that run real nodes, see [Comprehensive Testing](#comprehensive-testing)
 
@@ -279,19 +278,17 @@ cargo run -- --data-dir ~/.cipherstream-a peers
 ### Basic Network Operations
 
 ```rust,no_run
-use cipherstream::{AppConfig, DomainResult, InMemoryEventPublisher, LibP2pNetworkService};
+use cipherstream::{AppConfig, DomainResult, LibP2pNetworkService};
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> DomainResult<()> {
-    // Initialize configuration and event system. Clearing
-    // `network.bootstrap_peers` turns the DHT off, for local-only use.
+    // Clearing `network.bootstrap_peers` turns the DHT off, for local-only use.
     // Set `network.local_discovery` to false to disable mDNS.
     let config = Arc::new(AppConfig::default());
-    let event_publisher = Arc::new(InMemoryEventPublisher::new());
 
     // This constructor creates a temporary identity.
-    let network_service = LibP2pNetworkService::new(config, event_publisher).await?;
+    let network_service = LibP2pNetworkService::new(config).await?;
 
     // Start listening (automatically enables mDNS + Kademlia bootstrap)
     network_service.start(8000).await?;
@@ -420,8 +417,6 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - **Noise Protocol**: Connection-level encryption and authentication
 
 #### Core Architecture
-- **Domain-Driven Design**: Clean separation of concerns
-- **Event-Driven Architecture**: Pub/sub domain events
 - **Async/Await**: Tokio-based high-performance I/O
 - **Configuration Management**: Environment-based configuration
 - **Comprehensive Error Handling**: Type-safe error propagation

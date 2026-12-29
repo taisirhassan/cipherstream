@@ -1,6 +1,4 @@
 pub mod crypto;
-pub mod domain;
-pub mod traits;
 
-pub use domain::*;
-pub use traits::*;
+/// For errors that nothing but their message is needed of
+pub type DomainResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

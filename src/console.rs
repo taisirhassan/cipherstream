@@ -1,7 +1,7 @@
 //! Shows peers and transfers in the terminal, and asks about offered files.
 
 use cipherstream::{
-    core::traits::DomainResult,
+    DomainResult,
     file_transfer::{Direction, FoundFile, MAX_FOUND, OwnFile, Transfer, TransferState, Transfers},
     infrastructure::network::PeerStatus,
 };
