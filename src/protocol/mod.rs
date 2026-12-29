@@ -3,8 +3,13 @@
 //! The sender offers a file. That request is answered only once the receiver has
 //! the file or does not want it, so the connection stays open until then. In the
 //! meantime the receiver requests the data, in chunks that it can verify.
+//!
+//! Both the network, which carries these messages, and the file transfers, which
+//! give them a meaning, build on this. It knows about neither of them.
 
-use super::codec::Message;
+mod codec;
+
+pub use codec::{Message, MessageCodec};
 use serde::{Deserialize, Serialize};
 
 pub const OFFER_PROTOCOL: &str = "/cipherstream/offer/1.0.0";
@@ -19,9 +24,22 @@ pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 /// The most that a message without file data may take up
 const MAX_CONTROL_SIZE: usize = 4 * 1024;
 
+// How much the file transfers ask of a peer at a time. The network has to have
+// room for that.
+
+/// How many files are offered to a peer at a time. The others wait.
+pub(crate) const MAX_OFFERS: usize = 8;
+
+/// How many files are downloaded from a peer at a time. The others wait.
+pub(crate) const MAX_DOWNLOADS_PER_PEER: usize = 4;
+
+/// How many chunks of a file are requested at a time, so that the connection is
+/// busy while we wait for the next one
+pub(crate) const CHUNKS_AT_ONCE: usize = 4;
+
 /// Identifies the contents of a file, whatever its name is
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ContentId(pub(super) [u8; 32]);
+pub struct ContentId(pub(crate) [u8; 32]);
 
 impl ContentId {
     pub fn to_hex(&self) -> String {
@@ -29,7 +47,7 @@ impl ContentId {
     }
 
     /// Whether this is what [`Self::to_hex`] returns for some file
-    pub(super) fn is_hex(text: &str) -> bool {
+    pub(crate) fn is_hex(text: &str) -> bool {
         hex::decode_to_slice(text, &mut [0; 32]).is_ok() && !text.contains(char::is_uppercase)
     }
 }

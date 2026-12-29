@@ -9,10 +9,13 @@ pub mod core;
 // Application layer
 pub mod application;
 
+// What nodes say to each other. The layers below build on this one.
+pub mod protocol;
+
 // Infrastructure layer
 pub mod infrastructure;
 
-// File transfer protocol layer
+// Sending and receiving files over the network
 pub mod file_transfer;
 
 // A running node, and how commands talk to it

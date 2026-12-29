@@ -1,9 +1,7 @@
-pub mod codec;
 pub mod files;
 mod history;
 pub mod service;
-pub mod types;
+mod transfer;
 
-pub use codec::MessageCodec;
-pub use service::{AcceptPolicy, Direction, Transfer, TransferState, Transfers};
-pub use types::{ContentId, DataReply, DataRequest, Offer, OfferId, OfferReply};
+pub use service::Transfers;
+pub use transfer::{AcceptPolicy, Direction, Transfer, TransferState};

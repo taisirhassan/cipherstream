@@ -1,6 +1,6 @@
 //! Reading files to send, and writing the ones we receive. All of this blocks.
 
-use super::types::{CHUNK_SIZE, ContentId, MAX_FILE_SIZE};
+use crate::protocol::{CHUNK_SIZE, ContentId, MAX_FILE_SIZE};
 use ring::digest::{Context, SHA256, digest};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
