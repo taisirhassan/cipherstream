@@ -1,353 +1,290 @@
-# CipherStream - Advanced P2P File Sharing
+# CipherStream
 
-Cipherstreams is a secure P2P file sharing application built with Rust and **libp2p**, featuring advanced networking protocols, cryptographic security, and comprehensive peer discovery capabilities.
+CipherStream is a peer-to-peer file sharing tool built with Rust and libp2p.
+Send a file to one peer, download from several at once, or sync a folder.
+Use the command line or the interactive terminal view.
 
-## Project Status
+<img src="docs/media/send.gif" width="820" alt="Bob accepts holiday.mp4 from Alice in the interactive view and watches the transfer finish.">
 
-**Work in progress.** You can [send a file to one peer](#send-and-receive-files),
-[share files with anyone who connects](#share-and-find-files) or
-[keep a copy of a shared folder](#share-and-sync-folders). Downloads can
-use several peers at once and resume after an interruption.
+All recordings use nodes on one computer.
 
-Working today:
+## Install
 
-- mDNS Discovery: Automatic local network peer discovery and connection
-- Kademlia DHT: Global peer routing and distributed hash table connectivity
-- Gossipsub Messaging: Topic-based publish-subscribe communication
-- Request-Response: File offers, searches and requests for missing chunks
-- Identify Protocol: Peer identification and capability discovery
-- Secure Transport: TCP + Noise encryption + Yamux multiplexing
-- File integrity: Both peers verify each chunk with SHA-256
+Use Rust 1.89+ and Cargo. Add Cargo's bin directory (usually `~/.cargo/bin`)
+to your `PATH`.
 
-`start` saves the node's private key in `<data-dir>/identity.key`.
-Restart with the same directory to keep the same peer ID.
-
-## Key Features
-
-### Advanced Peer-to-Peer Networking
-Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**, **Filecoin**, and **Optimism**
-
-- **Multi-layer Discovery**: 
-- Local Discovery via mDNS (same WiFi/LAN)
-- Global Discovery via Kademlia DHT (internet-wide)
-- **Ping**: Detect lost connections during transfers
-- **Bootstrap Integration**: Automatic connection to IPFS bootstrap nodes for global DHT participation
-
-###  **Enterprise-Grade Security**
-- **Secure Transport**: Noise protocol for connection-level encryption
-- **Identity Verification**: Cryptographic peer identity validation
-- **Library helpers**: AES-256-GCM encryption and Ed25519 signatures are
-  available separately. Transfers use Noise without an additional layer
-  of file encryption.
-
-### File Transfer
-
-- For files sent with `send`, the receiver decides which offers to accept.
-- The sender hashes the file in 1 MiB chunks. It refuses to send a chunk
-  if its contents have changed since hashing.
-- The receiver verifies each chunk before saving it. On resume, it checks
-  the partial file and requests only missing or damaged chunks.
-- The receiver rejects names that point outside the download directory.
-  For individual downloads, if `a.txt` exists, the new file becomes
-  `a (1).txt`, and so on.
-- Folder sync copies new and changed files and keeps your local edits.
-
-### Clean Architecture
-- Domain-Driven Design: Clear separation between business logic and infrastructure
-- Async-First: Built on Tokio for high-performance concurrent operations  
-- Testing: Unit tests plus tests that run real nodes, see [Comprehensive Testing](#comprehensive-testing)
-
-##  Network Architecture
-
-### libp2p Protocol Stack
-
-```text
-┌─────────────────────────────────────────────────────┐
-│               CipherStream Application              │ 
-├─────────────────────────────────────────────────────┤
-│  File Transfer Protocol (Custom)                    │
-├─────────────────────────────────────────────────────┤
-│  mDNS  │  Kademlia  │  Gossipsub  │  Req/Resp │  Protocol Layer
-│  Local    │  Global DHT   │  Pub/Sub    │  Direct   │
-│  Discovery│  Routing      │  Messaging  │  Transfer │
-├─────────────────────────────────────────────────────┤
-│              Identify (Peer Discovery)              │
-├─────────────────────────────────────────────────────┤
-│              Yamux (Stream Multiplexing)            │  Multiplexing
-├─────────────────────────────────────────────────────┤
-│              Noise (Secure Encryption)              │  Security Layer
-├─────────────────────────────────────────────────────┤
-│              TCP (Reliable Transport)               │  Transport Layer
-├─────────────────────────────────────────────────────┤
-│              IP (Internet Protocol)                 │  Network Layer
-└─────────────────────────────────────────────────────┘
+```sh
+git clone https://github.com/taisirhassan/cipherstream.git
+cd cipherstream
+cargo install --path . --locked
+cipherstream --help
 ```
 
-### Example Log Output
+## Quick start
 
-```text
-Local peer id: 12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ
-Added Kademlia bootstrap peer: QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN
-Added Kademlia bootstrap peer: QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa
-Node started on port 8000
-Listening on /ip4/192.0.2.1/tcp/8000
-Kademlia bootstrap initiated successfully
-mDNS discovered peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
-Connected to peer: 12D3KooWReuGhuVKjHRD19xP1hTXmJWBwNYPkWXqET2ucoJpzRMA
+Open three terminals in the clone. Keep the first two running.
+
+**1. Start Bob's node** in interactive mode on port 8000 (the default).
+
+```sh
+cipherstream --data-dir ~/.cipherstream-bob start --local-only -i
 ```
 
-## Quick Start
+**2. Start Alice's node** on a free port.
 
-### Prerequisites
-- **Rust 1.89+** with Cargo
-- Network connectivity for DHT bootstrap (optional for local-only usage)
-
-### Installation & Usage
-
-```bash
-# Clone and build
-git clone <repository-url>
-cd cipherstream  
-cargo build --release
-
-# Start a node with mDNS and the public DHT
-cargo run -- start --port 8000
+```sh
+cipherstream --data-dir ~/.cipherstream-alice start --local-only --port 0
 ```
 
-Leave the node running and use another terminal to query it.
+**3. Send this README** to Bob on the same computer.
 
-```bash
-cargo run -- status       # Show this node's peer ID and listening addresses
-cargo run -- peers        # List local peers and connected CipherStream peers
-cargo run -- peers --all  # Include other connections, such as public DHT peers
+```sh
+cipherstream --data-dir ~/.cipherstream-alice send README.md --to /ip4/127.0.0.1/tcp/8000
 ```
 
-To connect, run `cargo run -- connect <peer>`. Replace `<peer>` with the
-other node's peer ID or a reachable address from its `status` output.
+In Bob's terminal, press **Tab** for Transfers, then **a** to accept.
+Alice sees `Sent README.md`. Bob gets `~/.cipherstream-bob/downloads/README.md`.
+Press **q** to stop Bob and **Ctrl-C** to stop Alice.
 
-Every command accepts `--data-dir` (default `~/.cipherstream`). Use the
-same directory for `start` and the commands that talk to that node.
+Each node locks its own `--data-dir`. Reuse that directory for every
+command. Restarts preserve the peer ID, shares and sync settings.
+Keep `identity.key` private.
 
-### Send and Receive Files
+## Send to another computer
 
-Start a node on each machine. On the sender, replace the example address
-with the receiver's peer ID or a reachable address from its `status` output.
+These examples use the default data directory, `~/.cipherstream`.
+Run `cipherstream start --local-only` on both computers. This disables
+the public DHT. LAN discovery and direct connections still work.
 
-```bash
-cargo run -- send notes.txt --to /ip4/192.0.2.1/tcp/8000
+Find Bob with `cipherstream peers` in another terminal. Replace `PEER`
+with his peer ID or a reachable address from his `cipherstream status`.
+
+```sh
+cipherstream send notes.txt --to PEER
 ```
 
-With plain `start`, the receiver's terminal shows the sender, file name,
-size and transfer ID. For offer 12, type `y 12` to accept or `n 12` to refuse.
-The ID keeps your answer tied to that file if another offer arrives.
-You can also run `cargo run -- accept 12` or `cargo run -- refuse 12`
-in another terminal on the receiver.
+Bob sees the sender, filename, size and transfer ID. For offer 12,
+type `y 12` to accept or `n 12` to refuse. From another terminal, run
+`cipherstream accept 12` or `cipherstream refuse 12`.
 
-`send` shows progress. Press Ctrl-C in that terminal to cancel. On either node,
-run `cargo run -- transfers` to see active and recent transfers. Use
-`cargo run -- cancel <ID>` with the ID shown on that node.
+- To accept automatically, add `--accept-from PEER_ID` to `start` once
+  per trusted sender, or `--accept-all` for anyone. Without a terminal
+  or attached view, the node refuses other offers.
+- `--download-dir DIR` overrides `<data-dir>/downloads`. Individual downloads
+  reject paths outside it and never overwrite files. A second `notes.txt`
+  becomes `notes (1).txt`.
+- `cipherstream transfers` lists active and recent transfers. Use the local
+  ID with `cipherstream cancel ID`, or press **Ctrl-C** during `send`.
 
-Files go to `<data-dir>/downloads` by default. On the receiver, pass
-`--download-dir <DIR>` to `start` to change it. Add `--accept-from <PEER_ID>`
-once per trusted sender or `--accept-all` to accept files from anyone.
-Without a terminal or an [interactive view](#interactive-mode), the node
-refuses all other offers.
+## Share and download files
 
-If the connection drops, the sender retries for about five minutes
-without progress. If retries stop or the sender restarts, run the same
-`send` command again. If you restart the receiver, use the same data and
-download directories and accept the offer again if prompted. The receiver keeps
-partial files in `.cipherstream-partial` inside the download directory
-and cleans them up after seven days of inactivity.
+**Anyone who connects can find and download shared files without asking.**
+Use `send` for one recipient.
 
-### Share and Find Files
+```sh
+# Alice
+cipherstream share notes.txt photo.jpg
+cipherstream shared
 
-**Any peer that connects to your node can find and download files you
-share without asking you.** To offer a file to just one peer, use
-[`send`](#send-and-receive-files).
-
-With the node running, share one or more files from another terminal.
-
-```bash
-cargo run -- share notes.txt photo.jpg
-cargo run -- shared
+# Bob
+cipherstream search notes
+cipherstream get FILE_ID
 ```
 
-`share` prints a `get` command with the ID of each file. The files stay
-where they are. Each file stays shared until you change, remove or
-unshare it, even if you restart the node with the same data directory.
+Use the ID from `search` or the `get` command printed by `share`.
+Bob's node downloads chunks in parallel from peers with identical files,
+even under different names. It switches sources if a peer disconnects
+or sends bad data.
 
-`shared` lists the files you share and marks any that have changed or
-been removed. Run `share` again to share a changed file. To stop sharing
-a file, use `cargo run -- unshare notes.txt` or give its file ID in
-place of the path.
+<img src="docs/media/get.gif" width="820" alt="Bob searches by name and downloads one file from two peers at once.">
 
-If you share an identical copy at another path, it replaces the earlier
-entry in the list without changing either file. Sharing a changed file
-again replaces the previous entry for that path.
+- `search` asks connected CipherStream peers and locally discovered peers.
+  Filter by part of a name, ignoring case. Limits are 256 matches per
+  peer and 10,000 overall.
+- Repeat `--from PEER` on `search` or `get` to include more peers.
+  Each must answer the initial search or the command fails.
+- By default, `get` doesn't add downloads to your shared files.
+  `get FILE_ID --share` republishes the file with the original
+  publisher's signature. **If you share your download directory or a
+  folder containing it, files received through `get` or `send` are
+  shared automatically.**
+- `share` leaves files in place. Matching paths or contents replace the
+  previous entry. Changed or missing files become unavailable and
+  `shared` flags them. After edits, rerun `share`. To stop sharing,
+  run `cipherstream unshare notes.txt` or use the file ID.
 
-On another node, run `cargo run -- search` to see what peers share.
-To narrow the search, give part of a file name in upper or lower case.
+**Restart limitation.** After a restart, individually shared files and
+shared folders can retain old hashes if a replacement has exactly the
+same size and modification time. Mismatched chunks are refused. Rerun
+`share` for an individual file, or update the file's modification time
+to trigger a folder rescan.
 
-```bash
-cargo run -- search notes
-cargo run -- search notes --from /ip4/192.0.2.1/tcp/8000
+### Resume a transfer
+
+After a disconnect, `send` retries and `get` looks for sources until
+about five minutes pass without progress. If only the receiver restarts,
+reuse its data and download directories and accept again if prompted. If
+the sender restarts or retries end, repeat `send`. Repeat an interrupted
+`get` to resume it.
+
+The receiver rechecks `.cipherstream-partial` in the download directory,
+requests only missing or damaged chunks and removes partial files after
+seven days of inactivity. **Ctrl-C during `get` discards the partial file.**
+
+## Share and sync folders
+
+**Any connected peer who knows the shared name can copy current and
+future files without asking.** Omit `--name` to use the folder name.
+
+```sh
+# Alice shares an existing folder
+cipherstream folder share notes --name team
+
+# Bob uses Alice's peer ID or address
+cipherstream folder sync PEER team notes-copy
+cipherstream folder list
 ```
 
-`search` asks connected CipherStream peers and peers discovered on the
-local network. It does not search the public DHT for files. Each peer
-returns up to 256 matches, so try more of the name if a file is missing.
+`folder share` prints the sync command. Sync creates `notes-copy` if needed.
+Updates usually arrive within 30 seconds. Files modified in the last two
+seconds wait another scan. Pauses here are shortened.
 
-Run `cargo run -- get <ID>` with the file ID from `search` or `share`.
-To ask additional peers, add `--from <PEER>` to `search` or `get` once
-per peer. Replace the example address with a peer ID or reachable address.
-If a peer you name does not answer the initial search, the command fails.
+<img src="docs/media/folder.gif" width="820" alt="Bob syncs Alice's shared folder. Her next edit appears in his copy.">
 
-`get` downloads from all peers it finds that share the same contents,
-even under different names. It requests chunks from several peers at
-once and verifies each chunk before saving it. If a peer disconnects
-or sends bad data, `get` asks other peers for the missing chunks.
+- **Edits.** Sync replaces only unchanged copies. Local edits and different
+  existing files stay. Move yours aside for the shared version.
+- **Deletions.** Sync never deletes local files. Deleting the original
+  leaves the copy intact. Deleting only the copy triggers another download.
+- **Two-way sync.** Each peer shares its folder and syncs the other's into
+  it. If both edit the same file before syncing, each keeps its own
+  version. A file deleted on only one side returns from the other.
 
-If all sources disappear, `get` looks for peers and continues when one
-becomes available. It gives up after about five minutes without progress.
-Run the same command again to reuse the verified chunks in the download
-directory. **Pressing Ctrl-C in the `get` terminal cancels the download
-and discards the partial file.**
+`folder list` reports progress, errors and kept or skipped files.
+`cipherstream folder remove notes-copy` stops sharing and syncing that
+local path without deleting anything.
 
-By default, `get` does not share the download. To share the completed
-file with anyone who connects, run `cargo run -- get <ID> --share`.
-The publisher signs the file ID, name and size. Your node passes on
-that signed record, so other peers still see the original publisher's
-peer ID.
+<details>
+<summary>Folder limits and recovery</summary>
 
-### Share and Sync Folders
+- Limits are 1 TiB per file, 100,000 files per folder, 64 MiB per
+  listing, 1,024 bytes per relative path and 240 bytes per name.
+- Sync skips symlinks, dot-prefixed names, empty directories, timestamps
+  and permissions.
+- Excluded paths include the data directory, its ancestors and its
+  `shared`, `folders` and `logs` trees. You can share `downloads`.
+  To sync into it, point `--download-dir` elsewhere.
+- Sync resumes after restarts, even mid-copy. It waits for missing
+  destinations and retries offline peers at intervals up to a minute.
+  A symlink replacing either root pauses sync until restored.
+- If all files disappear, `folder list` reports an error. The node
+  resumes publishing when files return, reusing unchanged hashes.
 
-**Any peer that connects to your node and knows the folder's shared
-name can download its contents without asking you.** This includes
-files you add later.
+</details>
 
-On the first node, share an existing folder.
+## Interactive view
 
-```bash
-cargo run -- folder share notes --name team
+`cipherstream ui` attaches to a node and leaves transfers running on exit.
+Quitting `cipherstream start -i` (`--interactive`) stops the node.
+Both show offers, progress and speed. `get` also shows the publisher
+and peer count.
+
+<details>
+<summary>Keyboard shortcuts</summary>
+
+- **Tab** or **Left/Right** switches lists. Short terminals show one list.
+- **Up/Down** or **k/j** selects a row. **Home/End** jumps to either end.
+  **Enter** toggles enlarged details.
+- **p** toggles other peers. **o** connects by ID or address.
+- **s** sends to the selected peer. Type, paste or drop a path, then
+  press **Enter**. **Esc** backs out.
+- **a** accepts, **r** refuses and **c** asks to cancel.
+- **q** or **Ctrl-C** quits. Pending requests prompt for confirmation,
+  as do unfinished transfers with `start -i`. Confirm with **y** or
+  Ctrl-C again. Press **n** to stay.
+
+</details>
+
+## How it works
+
+```mermaid
+flowchart LR
+    C[Command line] --> N[Local node]
+    U[Terminal view] --> N
+    N <--> F[Files and state]
+    N <--> L[libp2p] <--> P[Other peers]
 ```
 
-Without `--name`, the node uses the folder's own name. The command
-prints a `folder sync` command with the peer ID and shared name.
+mDNS discovers LAN peers. By default, nodes also join the public Kademlia
+DHT via IPFS bootstrap peers. File searches go directly to peers.
+`peers --all` includes DHT connections. Identify reports peer capabilities.
+Ping detects lost connections.
 
-On the other node, give the peer ID or a reachable address, the shared
-name and the local folder for the copy. Replace the example address
-with one from the first node's `status` output.
+`cipherstream connect PEER` reuses connections. It queries the DHT
+only for IDs without known local addresses. Failed local connections
+don't trigger lookups.
 
-```bash
-cargo run -- folder sync /ip4/192.0.2.1/tcp/8000 team notes-copy
-cargo run -- folder list
+### Download verification
+
+Bob checks the size and ordered list of SHA-256 chunk hashes against
+the file ID. Sources verify each 1 MiB chunk before sending. Bob verifies
+it again before writing.
+
+```mermaid
+flowchart LR
+    A[Alice] -->|Chunks 1 and 3| H{Hash matches?}
+    C[Carol] -->|Chunks 2 and 4| H
+    H -->|Yes| W[Write chunk]
+    H -->|No| R[Ask another peer]
 ```
 
-`folder sync` creates `notes-copy` if needed. Run `folder list` on
-either node to see which folders it shares or syncs and check progress.
-The copy usually picks up new and changed files within about half a
-minute. If a file changed less than two seconds before a scan, the
-sharing node waits until the next scan to include it.
+### Security
 
-- Sync replaces a file only if it still matches a version from the
-  shared folder. If you edited it or already had a different file
-  there, your file stays. `folder list` shows how many files were kept.
-  Move yours out of the way to get the shared version.
-- Sync never deletes files from the copy. If the other peer deletes a
-  file, you keep it. If you delete a file the peer still shares, your
-  node downloads it again.
-- To sync both ways, have each node share its local folder and sync
-  the other node's folder into that same directory. If both sides edit
-  the same file before they sync, each keeps its own version. A file
-  deleted on one side comes back from the other.
+Noise authenticates and encrypts TCP connections. Yamux multiplexes streams.
+Peers see your address. CipherStream doesn't encrypt files on disk.
+Publishers sign shared file IDs, names and sizes. A valid signature
+doesn't guarantee safe contents. Only `send` asks permission by default.
 
-Sharing and syncing resume after a restart with the same data directory.
-Even if the node stops mid-sync, files already copied still get updates.
-If the peer goes offline, the node keeps trying, waiting up to a minute
-between attempts. If the copy's folder goes missing, for example when
-you disconnect a drive, the node waits for it to return before writing
-there again.
+CipherStream is under development and hasn't had an external audit.
 
-If all files disappear from a shared folder, `folder list` on the
-sharing node reports an error. The node publishes no new list until
-files return, then reuses the hashes of unchanged files. If a symbolic
-link replaces the folder itself, sharing and syncing pause with an
-error until you restore the folder.
+<details>
+<summary>Logging</summary>
 
-To stop sharing or syncing, give `folder remove` the local path, for
-example `cargo run -- folder remove notes-copy`. This stops both
-sharing and syncing for that path on this node and leaves all files
-in place.
+`start` logs to `<data-dir>/logs` and, unless interactive, the console.
 
-Each folder can have up to 100,000 files. The node skips symbolic links
-and files or directories whose names start with a dot. It does not
-copy permissions, dates or empty directories. You cannot share or sync
-the node's data directory or a folder that contains it. Its `shared`,
-`folders` and `logs` directories and their subfolders are also excluded.
-You can share `downloads`. To sync into it, start the node with
-`--download-dir` pointing elsewhere.
+- `CIPHERSTREAM_LOG_LEVEL=debug` overrides `RUST_LOG`. `--quiet` overrides
+  both, limiting console and file logs to warnings and errors.
+- `CIPHERSTREAM_LOG_FORMAT=json` selects console JSON.
+  `CIPHERSTREAM_LOG_FILE_FORMAT=json` does the same for files.
+- `CIPHERSTREAM_LOG_ROLL` accepts `hourly` or `daily` (default).
 
-### Interactive Mode
+</details>
 
-Run `cargo run -- ui` in another terminal to watch a running node. To start
-a new node with the same view, run `cargo run -- start --interactive`
-or `cargo run -- start -i`.
+## Development
 
-Your peer ID and listening addresses appear at the top. The peer list
-shows local peers and connected CipherStream peers. The transfer list
-shows the file name, size, progress and status of each active or recent
-transfer. Active transfers also show their speed. For `get`, you can see
-the publisher and how many peers you are downloading from. In a short
-terminal, you see one list at a time.
+The [CLI](src/main.rs) and [UI](src/ui/) use [local JSON commands](src/control.rs)
+to control the [node](src/node.rs).
+[Transfers](src/file_transfer/) cover offers, chunks, indexing and sync.
+[Infrastructure](src/infrastructure/) provides libp2p, identity and events.
+[Core](src/core/) contains traits and crypto.
 
-| Key | Action |
-| --- | --- |
-| Tab or Left/Right | Switch between peers and transfers |
-| Up/Down or `k`/`j` | Select a row |
-| Home/End | Select the first or last row |
-| Enter | Enlarge the details or return to the lists |
-| `p` | Show or hide other peers, including public DHT peers |
-| `o` | Connect by peer ID or address |
-| `s` | Send a file to the selected peer |
-| `a` / `r` | Accept or refuse the selected offer |
-| `c` | Cancel the selected transfer after confirmation |
-| `q` or Ctrl-C | Quit |
+See [test coverage](tests/TEST_COVERAGE.md) and [benchmarks](benches/).
 
-To send a file, select a peer and press `s`. Type or paste the path, or
-drop the file into the terminal. Press Enter to send or Esc to go back.
-
-While the view is open, even a node started without a terminal asks about
-files it would otherwise refuse. Automatic acceptance still applies. The
-top line shows how many offers need an answer.
-
-Quitting `ui` leaves the node and its transfers running. Quitting
-`start -i` stops the node. Both ask before quitting if a request from
-the view is still pending, such as a connection attempt. `start -i` also
-asks if a transfer is unfinished. Press `y` to quit or `n` to stay.
-Pressing Ctrl-C a second time also confirms.
-
-### Start Multiple Nodes for Testing
-
-Each running node locks its own data directory. Use `--port 0` to pick a
-free port and `--local-only` to disable the public DHT. Nodes can still
-discover each other via mDNS and connect directly by address.
-
-```bash
-# Terminal 1 - Node A
-cargo run -- --data-dir ~/.cipherstream-a start --local-only --port 0
-
-# Terminal 2 - Node B
-cargo run -- --data-dir ~/.cipherstream-b start --local-only --port 0
-
-# Terminal 3 - Check whether A has found B
-cargo run -- --data-dir ~/.cipherstream-b status
-cargo run -- --data-dir ~/.cipherstream-a peers
+```sh
+cargo test --locked         # Includes real nodes
+cargo test --locked --doc   # README examples
+cargo bench --locked        # Codec and hashing
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+# mDNS requires multicast
+cargo test --locked --test integration_test -- --ignored
 ```
 
-## Advanced Usage Examples
+<details>
+<summary>Rust examples</summary>
 
-### Basic Network Operations
+Start with a temporary identity and Kademlia disabled. Set
+`config.network.local_discovery = false` to disable mDNS. Gossipsub
+publishing requires another connected subscriber.
 
 ```rust,no_run
 use cipherstream::{AppConfig, DomainResult, InMemoryEventPublisher, LibP2pNetworkService};
@@ -355,207 +292,48 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> DomainResult<()> {
-    // Initialize configuration and event system. Clearing
-    // `network.bootstrap_peers` turns the DHT off, for local-only use.
-    // Set `network.local_discovery` to false to disable mDNS.
-    let config = Arc::new(AppConfig::default());
-    let event_publisher = Arc::new(InMemoryEventPublisher::new());
-
-    // This constructor creates a temporary identity.
-    let network_service = LibP2pNetworkService::new(config, event_publisher).await?;
-
-    // Start listening (automatically enables mDNS + Kademlia bootstrap)
-    network_service.start(8000).await?;
-
-    // Subscribe to file announcement topics
-    network_service.subscribe_topic("file-announcements").await?;
-    network_service.subscribe_topic("peer-discovery").await?;
-
+    let mut config = AppConfig::default();
+    config.network.bootstrap_peers.clear();
+    let events = Arc::new(InMemoryEventPublisher::new());
+    let network = LibP2pNetworkService::new(Arc::new(config), events).await?;
+    network.start(0).await?;
+    network.subscribe_topic("updates").await?;
     tokio::signal::ctrl_c().await?;
     Ok(())
 }
 ```
 
-`publish_message` returns an error if no connected peer has subscribed to
-the topic. The node's own subscription does not count.
-
-### Advanced Peer Discovery
+With Kademlia enabled, add a peer and start a lookup.
 
 ```rust,no_run
 use cipherstream::{DomainResult, LibP2pNetworkService};
 
-async fn find_peers(network_service: &LibP2pNetworkService) -> DomainResult<()> {
-    // Bootstrap custom Kademlia peers
-    let custom_bootstrap_peers = vec![
-        "/ip4/192.0.2.2/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ".parse()?,
-        "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN".parse()?,
-    ];
-    network_service.bootstrap_kademlia(custom_bootstrap_peers).await?;
-
-    // Add a peer to the Kademlia routing table
-    let peer = "12D3KooWELTKN6YQKcUPRTnjGtsEkAWJhckjiR2HfDEVtLAtyidQ".parse()?;
-    let address = "/ip4/192.0.2.1/tcp/8000".parse()?;
-    network_service.add_kademlia_address(peer, address).await?;
-
-    // Find the peers closest to it
-    network_service.find_closest_peers(peer).await
+async fn lookup(net: &LibP2pNetworkService, id: &str, address: &str) -> DomainResult<()> {
+    let peer = id.parse()?;
+    net.add_kademlia_address(peer, address.parse()?).await?;
+    net.find_closest_peers(peer).await
 }
 ```
 
-### Cryptographic Operations
+Use the separate AES-256-GCM and Ed25519 helpers.
 
-```rust,no_run
-use cipherstream::{DomainResult, crypto};
+```rust
+use cipherstream::{crypto, DomainResult};
 
-async fn protect_file() -> DomainResult<()> {
-    // File encryption with AES-256-GCM
+fn main() -> DomainResult<()> {
+    let data = b"notes";
     let key = crypto::generate_key()?;
-    let file_data = std::fs::read("document.pdf")?;
-    let encrypted = crypto::encrypt(&file_data, &key)?;
-    assert_eq!(crypto::decrypt(&encrypted, &key)?, file_data);
-
-    // Digital signatures with Ed25519
-    let (private_key, public_key) = crypto::generate_signing_keypair()?;
-    let signature = crypto::sign_message(&file_data, &private_key)?;
-    let is_valid = crypto::verify_signature(&file_data, &signature, &public_key)?;
-    println!("Signature valid: {is_valid}");
-
-    // File integrity checking
-    let file_hash = crypto::compute_file_hash("document.pdf").await?;
-    println!("SHA-256: {file_hash}");
+    let encrypted = crypto::encrypt(data, &key)?;
+    assert_eq!(crypto::decrypt(&encrypted, &key)?, data);
+    let (secret, public) = crypto::generate_signing_keypair()?;
+    let signature = crypto::sign_message(data, &secret)?;
+    assert!(crypto::verify_signature(data, &signature, &public)?);
     Ok(())
 }
 ```
 
-## Comprehensive Testing
+</details>
 
-See [Test coverage](tests/TEST_COVERAGE.md) for what each test file checks.
+## License
 
-```bash
-# Includes tests that start real nodes as separate processes
-cargo test
-
-# Run just the ignored mDNS transfer test, which requires multicast
-./test.sh integration --no-ignore
-```
-
-### Performance Benchmarks
-
-Run `cargo bench` to measure the codec and hashing on your machine.
-
-## Logging & Diagnostics
-
-`start` writes logs to the console and to `<data-dir>/logs`.
-With `start --interactive`, logs go only to `<data-dir>/logs`.
-
-- Control log verbosity with env or CLI:
-  - `CIPHERSTREAM_LOG_LEVEL=debug cargo run -- start --port 8000`
-  - `cargo run -- --quiet start` (forces warn-level)
-- Enable JSON logs for production by setting:
-  - `CIPHERSTREAM_LOG_FORMAT=json` (see below)
-
-### JSON log output
-
-Set `CIPHERSTREAM_LOG_FORMAT=json` to switch the console layer to JSON (useful for log aggregation).
-Set `CIPHERSTREAM_LOG_FILE_FORMAT=json` to emit JSON logs to file.
-Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: daily).
-
-### Profiling & Benchmarks
-
-- Install flamegraph: `cargo install flamegraph`
-- Run flamegraph: `cargo flamegraph -- cargo run -- start --port 8000`
-- Criterion benches: `cargo bench` (see `benches/codec_bench.rs` and `benches/hash_bench.rs`)
-
-## Development Status
-
-### Completed Features
-
-#### Advanced Networking (libp2p)
-- **mDNS Local Discovery**: Automatic peer discovery on LAN/WiFi networks
-- **Kademlia DHT**: Global peer routing with IPFS bootstrap integration  
-- **Gossipsub Messaging**: Topic-based publish-subscribe communication
-- **Request-Response**: Direct peer-to-peer file transfer protocol
-- Reuse open connections for repeated transfers to the same peer
-- **Identify Protocol**: Peer identification and capability advertising
-- **Secure Transport**: TCP + Noise encryption + Yamux multiplexing
-
-#### File Transfers
-- Send files by peer ID or address and accept or refuse incoming offers
-- Index shared files and save their signed metadata and chunk hashes in `<data-dir>/shared`
-- Search by name and download the same file from several peers at once
-- Share folders and sync new and changed files between nodes
-- Track progress and cancel transfers
-- Resume interrupted transfers using verified chunks
-
-####  Security & Cryptography
-- **AES-256-GCM and Ed25519**: Library helpers for encryption and signatures
-- **SHA-256**: Chunk verification on both peers
-- **Noise Protocol**: Connection-level encryption and authentication
-
-#### Core Architecture
-- **Domain-Driven Design**: Clean separation of concerns
-- **Event-Driven Architecture**: Pub/sub domain events
-- **Async/Await**: Tokio-based high-performance I/O
-- **Configuration Management**: Environment-based configuration
-- **Comprehensive Error Handling**: Type-safe error propagation
-
-##  Dependencies & Technology Stack
-
-### **Core Dependencies**
-
-- Networking: `libp2p`
-- Async runtime: `tokio`
-- Cryptography: `ring`
-- Serialization: `serde` with `postcard` for file transfers, the index and transfer history,
-  and `serde_json` for commands to the running node
-- CLI: `clap`
-- Logging: `tracing`
-
-See [Cargo.toml](Cargo.toml) for versions and features.
-
-## Why CipherStream?
-
-### Production-Grade libp2p Implementation
-
-CipherStream leverages **libp2p** - the same networking foundation trusted by:
-- Ethereum: Blockchain peer-to-peer networking
-- IPFS: Distributed file system protocol  
-- Filecoin: Decentralized storage network
-- Optimism: Layer 2 scaling solution
-
-### **Advanced Peer Discovery Capabilities**
-
-- Local Networks: Zero-config discovery via mDNS on WiFi/LAN
-- Global Networks: Internet-wide peer routing via Kademlia DHT  
-- For a peer ID, `connect` uses a known mDNS address or, if none is known,
-  queries the DHT when enabled. A failed local dial does not trigger a DHT lookup.
-- Real-time Updates: Dynamic peer join/leave detection
-
-### **Enterprise Security Standards**
-
-- Transport Security: Noise protocol for connection-level protection
-- Identity Verification: Cryptographic peer authentication
-- File integrity: SHA-256 verification of each chunk before sending and after receipt
-
-##  Contributing
-
-1. **Fork** the repository
-2. **Create** a feature branch: `git checkout -b feature/amazing-feature`
-3. **Implement** changes with comprehensive tests
-4. **Ensure** all tests pass: `cargo test`
-5. **Submit** a Pull Request with detailed description
-
-### **Development Guidelines**
-
-- **Code Quality**: All code must pass `cargo clippy` and `cargo fmt`
-- **Test Coverage**: New features require corresponding tests
-- **Documentation**: Public APIs must be documented
-- **Performance**: Benchmark critical paths for regression detection
-
-##  License
-
-This project is licensed under the [MIT License](LICENSE).
-
----
-
-*Built with Rust and libp2p.*
+[MIT](LICENSE)

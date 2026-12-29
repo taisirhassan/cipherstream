@@ -37,7 +37,7 @@ use cipherstream::{
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
-    /// Reduce console logging noise (overrides env log level to warnings)
+    /// Only log warnings and errors, whatever the environment says
     #[arg(long, global = true, default_value_t = false)]
     quiet: bool,
 
@@ -110,8 +110,9 @@ enum Commands {
     },
     /// List the files that the running node shares
     Shared,
-    /// Find files that connected peers share. Each peer tells about 256 files at
-    /// most, so search for a part of the name if one shares more.
+    /// Find files that peers share. This asks those that are connected or on the
+    /// local network. Each returns up to 256 matches, so search for a part of the
+    /// name if one shares more.
     Search {
         /// Part of the name, in upper or lower case. [default: any name]
         #[arg(default_value = "", hide_default_value = true)]
@@ -405,7 +406,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             let dir = DataDir::open(&data_dir)?;
             // This guard needs to stay in scope, otherwise logs stop writing.
             let _guard = init_node_logging(&data_dir.join("logs"), cli.quiet, !interactive)?;
-            info!("Starting node on port {}...", port);
+            info!("Starting node...");
 
             // Create application configuration
             let download_dir = download_dir.unwrap_or_else(|| data_dir.join("downloads"));
@@ -432,7 +433,8 @@ async fn run(cli: Cli) -> DomainResult<()> {
             };
             let ask = policy.ask && !interactive;
             let node = Node::start(Arc::new(config), event_publisher, dir, policy).await?;
-            info!("Node started on port {}", port);
+            // The addresses are logged separately, as the port can be chosen by the system
+            info!("Node started");
 
             // Returning, rather than being killed, flushes the log file
             tokio::select! {
@@ -510,10 +512,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             duration_secs,
             port,
         } => {
-            info!(
-                "Discovering peers for {} seconds on port {}...",
-                duration_secs, port
-            );
+            info!("Discovering peers for {} seconds...", duration_secs);
 
             // Minimal ephemeral setup to leverage the network service
             let config = AppConfig {

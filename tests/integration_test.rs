@@ -143,10 +143,10 @@ fn commands_use_the_running_node() {
 
     let node = TestNode::start(first, &[]);
     let id = node.wait_for("Local peer id: ");
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
     let other_id = other.wait_for("Local peer id: ");
-    other.wait_for("Node started on port");
+    other.wait_for("Node started");
 
     let error = run(first, &START).unwrap_err();
     assert!(error.contains("already running"), "{error}");
@@ -174,7 +174,7 @@ fn commands_use_the_running_node() {
     let trust = ["--accept-from", &other_id, "--download-dir", "received"];
     let node = TestNode::start(first, &trust);
     assert_eq!(node.wait_for("Local peer id: "), id);
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
 
     let sent = run(second, &["send", "a.txt", "--to", &address_of(first)]).unwrap();
     assert_eq!(sent.trim(), format!("Sent a.txt (5 B) to {id}"));
@@ -194,9 +194,9 @@ fn files_can_be_shared_and_got() {
     let (first, second) = (first.path(), second.path());
     let node = TestNode::start(first, &[]);
     let id = node.wait_for("Local peer id: ");
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
-    other.wait_for("Node started on port");
+    other.wait_for("Node started");
     let address = address_of(first);
 
     assert_eq!(
@@ -260,9 +260,9 @@ fn folders_can_be_shared_and_synced() {
     let (first, second) = (first.path(), second.path());
     let node = TestNode::start(first, &[]);
     let id = node.wait_for("Local peer id: ");
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
-    other.wait_for("Node started on port");
+    other.wait_for("Node started");
     let address = address_of(first);
 
     let folders = run(first, &["folder", "list"]).unwrap();
@@ -316,10 +316,10 @@ fn test_peer_discovery_and_transfer() {
     // The peer ID is logged first, but only a node that is listening has started
     let receiver = TestNode::start(&receiver_dir, &["--accept-all"]);
     let receiver_id = receiver.wait_for("Local peer id: ");
-    receiver.wait_for("Node started on port");
+    receiver.wait_for("Node started");
 
     let sender = TestNode::start(&sender_dir, &[]);
-    sender.wait_for("Node started on port");
+    sender.wait_for("Node started");
     wait_until_connected(&sender_dir, &receiver_id);
 
     let sent = run(
