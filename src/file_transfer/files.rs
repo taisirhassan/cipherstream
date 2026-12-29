@@ -2,6 +2,7 @@
 
 use crate::protocol::{CHUNK_SIZE, ContentId, MAX_FILE_SIZE};
 use ring::digest::{Context, SHA256, digest};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,14 +17,11 @@ type Hash = [u8; 32];
 /// How many hashes fit in a chunk
 const HASHES_PER_PAGE: usize = CHUNK_SIZE / size_of::<Hash>();
 
-/// Leaves room for the number that is added to a name that is taken
-const MAX_NAME_SIZE: usize = 240;
-
 /// How long to keep what we have of a file that is not sent any more
 const ABANDONED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The hash of each chunk of a file
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChunkHashes {
     size: u64,
     hashes: Vec<Hash>,
@@ -118,18 +116,20 @@ fn finish(context: Context) -> Hash {
 /// changed or replaced after that, nobody has agreed to send what it is then.
 ///
 /// It is not kept open, as there can be more of them than a process may open.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceFile {
     path: PathBuf,
     version: Version,
 }
 
 /// Tells apart different files, and most versions of the same one
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Version {
     size: u64,
     modified: Option<SystemTime>,
+    /// Can be another one after the computer was restarted, so it is not stored
     #[cfg(unix)]
+    #[serde(skip)]
     inode: (u64, u64),
 }
 
@@ -167,6 +167,21 @@ impl SourceFile {
 
     pub fn size(&self) -> u64 {
         self.version.size
+    }
+
+    /// Whether the file seems to be there as it was. This is only a hint, unlike
+    /// what [`Self::read_chunk`] returns.
+    pub fn is_current(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|metadata| {
+            let Version { size, modified, .. } = Version::of(&metadata);
+            metadata.is_file() && (size, modified) == (self.version.size, self.version.modified)
+        })
+    }
+
+    /// The same, but this also notices most files that only look the same. It does not
+    /// work after [`Self`] was stored.
+    pub fn is_unchanged(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|metadata| Version::of(&metadata) == self.version)
     }
 
     /// Hash the file. This calls `progress` with the number of bytes read so far,
@@ -239,7 +254,7 @@ impl Downloads {
             let entry = entry?;
             // If somebody has put something else here, it is not ours to delete
             let name = entry.file_name();
-            if !name.to_str().is_some_and(ContentId::is_hex) {
+            if name.to_str().and_then(ContentId::from_hex).is_none() {
                 continue;
             }
             let is_abandoned = |metadata: Metadata| {
@@ -286,7 +301,7 @@ impl Downloads {
 }
 
 /// Create a directory that only our user can access, if there is none
-fn create_private_dir(path: &Path) -> io::Result<()> {
+pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -395,7 +410,8 @@ impl PartialFile {
         self.file.write_all(chunk)
     }
 
-    /// Give the complete file its name, or if that is taken, a similar one
+    /// Give the complete file its name, or if that is taken, a similar one.
+    /// Returns where it is.
     pub fn finish(self, name: &str) -> io::Result<PathBuf> {
         // Cuts off anything that was there before
         self.file.set_len(self.hashes.size)?;
@@ -436,55 +452,6 @@ fn numbered(name: &str, number: u32) -> String {
         Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({number}).{extension}"),
         _ => format!("{name} ({number})"),
     }
-}
-
-/// Check that a name from another peer stays inside the download directory, and
-/// is what it looks like
-pub fn check_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
-        Err("not a file name")
-    } else if name.len() > MAX_NAME_SIZE {
-        Err("the file name is too long")
-    } else if name.contains(is_deceptive) {
-        Err("the file name contains invisible characters")
-    } else if cfg!(windows) && !is_windows_name(name) {
-        Err("the file name is not possible on Windows")
-    } else {
-        Ok(())
-    }
-}
-
-/// Characters that can change how text is displayed: control characters, which a
-/// terminal may obey, and those that change the direction of the text
-fn is_deceptive(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
-fn is_windows_name(name: &str) -> bool {
-    // These refer to devices, whatever the extension
-    let device = name.split('.').next().unwrap_or_default().trim_end();
-    let device = device.to_ascii_uppercase();
-    let numbered = |prefix| {
-        device.strip_prefix(prefix).is_some_and(|n: &str| {
-            let mut n = n.chars();
-            // Those with superscript digits exist as well
-            matches!(n.next(), Some('1'..='9' | '¹' | '²' | '³')) && n.next().is_none()
-        })
-    };
-    !(name.contains(['<', '>', ':', '"', '|', '?', '*'])
-        || name.ends_with(['.', ' '])
-        || matches!(&device[..], "CON" | "PRN" | "AUX" | "NUL")
-        || numbered("COM")
-        || numbered("LPT"))
-}
-
-/// Make text from another peer safe to show
-pub fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|c| !is_deceptive(*c))
-        .take(200)
-        .collect()
 }
 
 #[cfg(test)]
@@ -744,27 +711,5 @@ mod tests {
         let (partial, _) = open_partial(&downloads, b"");
         assert!(partial.finish("missing/file.bin").is_err());
         assert_eq!(names(&downloads.partial).len(), 1);
-    }
-
-    #[test]
-    fn names_cannot_leave_the_directory_or_deceive() {
-        for name in ["a.txt", ".hidden", "ünï cödé 日本.txt", "a..b"] {
-            assert_eq!(check_name(name), Ok(()), "{name}");
-        }
-        let long = "x".repeat(MAX_NAME_SIZE + 1);
-        for name in ["", ".", "..", "/etc/passwd", "../a", "a\\b", &long] {
-            assert!(check_name(name).is_err(), "{name}");
-        }
-        for name in ["a\0", "a\nb", "\x1b[2Jcleared", "gpj.\u{202e}exe"] {
-            assert!(check_name(name).is_err(), "{name:?}");
-            assert_eq!(check_name(&printable(name)), Ok(()));
-        }
-
-        for name in ["CON", "nul.txt", "com1.log", "a:b", "a.", "a?"] {
-            assert!(!is_windows_name(name), "{name}");
-        }
-        for name in ["console", "a.txt", "COM", "com10", "com0", "COMA.txt"] {
-            assert!(is_windows_name(name), "{name}");
-        }
     }
 }

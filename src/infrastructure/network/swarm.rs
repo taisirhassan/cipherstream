@@ -5,10 +5,7 @@ use super::behaviour::{
     CipherStreamBehaviour, CipherStreamBehaviourEvent, Kademlia, PROTOCOL_VERSION,
 };
 use super::{IncomingRequest, NetworkEvent, PeerStatus, RequestError};
-use crate::core::{
-    domain::{DomainEvent, Peer},
-    traits::{DomainResult, EventPublisher},
-};
+use crate::core::DomainResult;
 use crate::infrastructure::data_dir::DataDir;
 use crate::protocol::{DataReply, DataRequest, Offer, OfferReply};
 use futures::stream::StreamExt;
@@ -16,7 +13,9 @@ use libp2p::{
     Multiaddr, PeerId, Swarm, TransportError, gossipsub, identify, kad, mdns,
     multiaddr::Protocol,
     ping,
-    request_response::{self, OutboundFailure, OutboundRequestId, ResponseChannel},
+    request_response::{
+        self, InboundRequestId, OutboundFailure, OutboundRequestId, ResponseChannel,
+    },
     swarm::{
         ConnectionId, SwarmEvent,
         dial_opts::{DialOpts, PeerCondition},
@@ -24,11 +23,15 @@ use libp2p::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::SystemTime;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 const DHT_DISABLED: &str = "The DHT is off because no bootstrap peers are configured";
+
+/// Requests for data that are answered at a time. That takes until the peer has
+/// read the answer, and anybody may request what is shared, so this is what
+/// limits how much memory that takes up. More are dropped.
+pub(super) const MAX_ANSWERS: usize = 256;
 
 pub(super) type Outcome<T> = oneshot::Sender<Result<T, RequestError>>;
 
@@ -64,11 +67,12 @@ pub(super) enum NetworkCommand {
 pub(super) struct SwarmTask {
     swarm: Swarm<CipherStreamBehaviour>,
     event_tx: broadcast::Sender<NetworkEvent>,
-    domain_event_tx: mpsc::Sender<DomainEvent>,
     request_tx: mpsc::Sender<IncomingRequest>,
     /// Callers waiting for an answer from another peer
     offers: HashMap<OutboundRequestId, Outcome<OfferReply>>,
     data_requests: HashMap<OutboundRequestId, Outcome<DataReply>>,
+    /// The requests for data that we are answering, see [`MAX_ANSWERS`]
+    answers: HashSet<InboundRequestId>,
     /// Whether joining the DHT has been started, or is not wanted
     bootstrapped: bool,
     /// The open connections, with the address if it was us who connected
@@ -90,7 +94,6 @@ impl SwarmTask {
     pub(super) fn new(
         swarm: Swarm<CipherStreamBehaviour>,
         event_tx: broadcast::Sender<NetworkEvent>,
-        domain_event_tx: mpsc::Sender<DomainEvent>,
         request_tx: mpsc::Sender<IncomingRequest>,
         data_dir: Option<Arc<DataDir>>,
     ) -> Self {
@@ -98,10 +101,10 @@ impl SwarmTask {
             bootstrapped: !swarm.behaviour().kademlia.is_enabled(),
             swarm,
             event_tx,
-            domain_event_tx,
             request_tx,
             offers: HashMap::new(),
             data_requests: HashMap::new(),
+            answers: HashSet::new(),
             connections: HashMap::new(),
             local_peers: HashMap::new(),
             cipherstream_peers: HashSet::new(),
@@ -381,9 +384,6 @@ impl SwarmTask {
                 if num_established.get() == 1 {
                     info!("Connected to peer: {}", peer_id);
                     self.emit(NetworkEvent::PeerConnected(peer_id));
-                    self.publish(DomainEvent::PeerConnected {
-                        peer_id: peer_id.into(),
-                    });
                 }
             }
             SwarmEvent::ConnectionClosed {
@@ -397,9 +397,6 @@ impl SwarmTask {
                     info!("Disconnected from peer: {}", peer_id);
                     self.cipherstream_peers.remove(&peer_id);
                     self.emit(NetworkEvent::PeerDisconnected(peer_id));
-                    self.publish(DomainEvent::PeerDisconnected {
-                        peer_id: peer_id.into(),
-                    });
                 }
             }
             SwarmEvent::OutgoingConnectionError {
@@ -428,12 +425,14 @@ impl SwarmTask {
                     );
                 }
                 CipherStreamBehaviourEvent::Data(event) => {
-                    handle_request_event(
-                        event,
-                        &mut self.data_requests,
-                        &self.request_tx,
-                        IncomingRequest::Data,
-                    );
+                    if limit_answers(&mut self.answers, &event) {
+                        handle_request_event(
+                            event,
+                            &mut self.data_requests,
+                            &self.request_tx,
+                            IncomingRequest::Data,
+                        );
+                    }
                 }
                 CipherStreamBehaviourEvent::Ping(event) => self.handle_ping_event(event),
                 CipherStreamBehaviourEvent::Gossipsub(event) => self.handle_gossipsub_event(event),
@@ -513,7 +512,7 @@ impl SwarmTask {
                 }
                 for (peer_id, addresses) in discovered {
                     info!("mDNS discovered peer: {}", peer_id);
-                    self.announce_discovered(peer_id, &addresses);
+                    self.emit(NetworkEvent::PeerDiscovered(peer_id));
 
                     // DHT traffic must not use up the connections to local peers
                     self.swarm.behaviour_mut().limits.bypass_peer_id(&peer_id);
@@ -565,7 +564,7 @@ impl SwarmTask {
                     };
                     debug!("Kademlia found {} close peers", peers.len());
                     for peer in &peers {
-                        self.announce_discovered(peer.peer_id, &peer.addrs);
+                        self.emit(NetworkEvent::PeerDiscovered(peer.peer_id));
                     }
                     self.finish_lookup(id, &peers);
                 }
@@ -593,11 +592,10 @@ impl SwarmTask {
             kad::Event::RoutingUpdated {
                 peer,
                 is_new_peer: true,
-                addresses,
                 ..
             } => {
                 debug!("Kademlia added peer to routing table: {}", peer);
-                self.announce_discovered(peer, &addresses.into_vec());
+                self.emit(NetworkEvent::PeerDiscovered(peer));
             }
             kad::Event::InboundRequest {
                 request:
@@ -614,43 +612,39 @@ impl SwarmTask {
         }
     }
 
-    fn announce_discovered(&self, peer_id: PeerId, addresses: &[Multiaddr]) {
-        self.emit(NetworkEvent::PeerDiscovered(peer_id));
-        self.publish(DomainEvent::PeerDiscovered {
-            peer: Peer {
-                id: peer_id.into(),
-                addresses: addresses.iter().map(ToString::to_string).collect(),
-                last_seen: SystemTime::now(),
-                is_connected: self.swarm.is_connected(&peer_id),
-            },
-        });
-    }
-
     fn emit(&self, event: NetworkEvent) {
         // Only fails when the service, and with it the receiver, is gone
         let _ = self.event_tx.send(event);
     }
-
-    fn publish(&self, event: DomainEvent) {
-        // Waiting for room would stop the network until the handlers catch up
-        if let Err(e) = self.domain_event_tx.try_send(event) {
-            warn!("Dropped a domain event: {}", e);
-        }
-    }
 }
 
-/// Publish domain events in order, until the swarm task is gone.
-///
-/// This is a task of its own because event handlers may call the network
-/// service, which would never return if the swarm task was waiting for them.
-pub(super) async fn publish_domain_events(
-    mut events: mpsc::Receiver<DomainEvent>,
-    publisher: Arc<dyn EventPublisher>,
-) {
-    while let Some(event) = events.recv().await {
-        if let Err(e) = publisher.publish(event).await {
-            error!("Failed to publish domain event: {}", e);
+/// Keep track of the requests that are being answered. Returns false if this is
+/// one too many, and has to be dropped.
+fn limit_answers(
+    answers: &mut HashSet<InboundRequestId>,
+    event: &request_response::Event<DataRequest, DataReply>,
+) -> bool {
+    use request_response::{Event, Message};
+    match event {
+        // Has to arrive, and the answer takes up no memory to speak of
+        Event::Message {
+            message:
+                Message::Request {
+                    request: DataRequest::Withdraw(_),
+                    ..
+                },
+            ..
+        } => true,
+        Event::Message {
+            message: Message::Request { request_id, .. },
+            ..
+        } => answers.len() < MAX_ANSWERS && answers.insert(*request_id),
+        // One of these follows every request, even if it is dropped
+        Event::ResponseSent { request_id, .. } | Event::InboundFailure { request_id, .. } => {
+            answers.remove(request_id);
+            true
         }
+        _ => true,
     }
 }
 

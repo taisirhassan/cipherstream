@@ -3,15 +3,20 @@
 //! The node listens on a loopback port. It writes the port to a file in its data
 //! directory, together with a token that proves that a client can read that file.
 //! The client sends one line of JSON, and the node answers with one. After
-//! `Request::Send`, more lines follow that report the progress. The answer to
-//! `Request::Watch` is a [`Snapshot`], followed by another one after each change.
+//! `Request::Send` and `Request::Get`, more lines follow that report the progress.
+//! The answer to `Request::Watch` is a [`Snapshot`], followed by another one after
+//! each change. `Request::Share` is answered with `null` now and then until it is
+//! done.
 
-use crate::core::{crypto, traits::DomainResult};
-use crate::file_transfer::{Transfer, Transfers};
+use crate::core::{DomainResult, crypto};
+use crate::file_transfer::{FoundFile, OwnFile, Transfer, Transfers};
 use crate::infrastructure::{
     data_dir::DataDir,
     network::{LibP2pNetworkService, NodeStatus, PeerStatus, parse_peer},
 };
+use crate::protocol::{ContentId, Query};
+use futures::future::BoxFuture;
+use libp2p::Multiaddr;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -37,7 +42,7 @@ const MAX_REQUEST_SIZE: u64 = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 64;
 
-/// Clients that send a file, or watch the node, stay for long. They must not keep
+/// Clients that transfer a file, or watch the node, stay for long. They must not keep
 /// out the others.
 const MAX_FOLLOWERS: usize = 32;
 
@@ -59,9 +64,27 @@ enum Request {
     Status,
     Peers,
     Connect(String),
-    Send { path: PathBuf, peer: String },
+    Send {
+        path: PathBuf,
+        peer: String,
+    },
+    Share(PathBuf),
+    Unshare(String),
+    Shared,
+    Search {
+        text: String,
+        from: Vec<String>,
+    },
+    Get {
+        file: String,
+        from: Vec<String>,
+        share: bool,
+    },
     Transfers,
-    Answer { id: u64, accept: bool },
+    Answer {
+        id: u64,
+        accept: bool,
+    },
     Cancel(u64),
     Watch,
 }
@@ -186,9 +209,11 @@ async fn answer(mut stream: TcpStream, token: &str, services: &Services) -> Doma
     let mut unexpected = [0];
     let mut hung_up = pin!(reader.read(&mut unexpected));
 
-    let file = match message.request {
-        Request::Send { path, peer } => Some((path, peer)),
-        Request::Watch => None,
+    let request = match message.request {
+        request @ (Request::Send { .. }
+        | Request::Get { .. }
+        | Request::Share(_)
+        | Request::Watch) => request,
         request => {
             // Nobody wants a peer to be looked up any more then
             let result = tokio::select! {
@@ -199,22 +224,36 @@ async fn answer(mut stream: TcpStream, token: &str, services: &Services) -> Doma
         }
     };
     let Ok(_permit) = services.followers.try_acquire() else {
-        let error = "Too many other commands are sending files or watching the node";
+        let error = "Too many other commands are transferring files or watching the node";
         return write_reply(&mut writer, Err(error.into())).await;
     };
-    let Some((path, peer)) = file else {
-        return tokio::select! {
-            result = report_all(&mut writer, services) => result,
-            _ = hung_up => Ok(()),
-        };
-    };
     let transfers = &services.transfers;
-    let send = async { transfers.send(path, parse_peer(&peer)?).await };
-    // If the client hangs up first, the file is not sent. It gets to know which one
-    // it was.
+    let start: BoxFuture<DomainResult<u64>> = match request {
+        Request::Send { path, peer } => {
+            Box::pin(async move { transfers.send(path, parse_peer(&peer)?).await })
+        }
+        Request::Get { file, from, share } => Box::pin(async move {
+            let file = ContentId::from_hex(&file).ok_or("This is not the ID of a file")?;
+            transfers.get_shared(file, parse_peers(&from)?, share).await
+        }),
+        Request::Share(path) => {
+            return tokio::select! {
+                result = share(&mut writer, transfers, path) => result,
+                _ = hung_up => Ok(()),
+            };
+        }
+        _ => {
+            return tokio::select! {
+                result = report_all(&mut writer, services) => result,
+                _ = hung_up => Ok(()),
+            };
+        }
+    };
+    // If the client hangs up first, the transfer is not started. It gets to know
+    // which one it was.
     let id = tokio::select! {
         biased;
-        id = send => match id {
+        id = start => match id {
             Ok(id) => id,
             Err(e) => return write_reply(&mut writer, Err(e)).await,
         },
@@ -225,10 +264,30 @@ async fn answer(mut stream: TcpStream, token: &str, services: &Services) -> Doma
         let _ = transfers.cancel(id);
         return Err(e);
     }
-    // From here on the file is sent whether or not somebody watches that
+    // From here on it goes on whether or not somebody watches that
     tokio::select! {
         result = report(&mut writer, transfers, id) => result,
         _ = hung_up => Ok(()),
+    }
+}
+
+fn parse_peers(peers: &[String]) -> DomainResult<Vec<Multiaddr>> {
+    peers.iter().map(|peer| parse_peer(peer)).collect()
+}
+
+/// Share a file. Reading it can take longer than a client waits for an answer.
+async fn share(
+    stream: &mut (impl AsyncWrite + Unpin),
+    transfers: &Transfers,
+    path: PathBuf,
+) -> DomainResult<()> {
+    let mut shared = pin!(transfers.share(path));
+    loop {
+        match tokio::time::timeout(MAX_REPORT_INTERVAL, &mut shared).await {
+            Err(_) => write_reply(stream, Ok(Value::Null)).await?,
+            Ok(Err(e)) => return write_reply(stream, Err(e)).await,
+            Ok(Ok(own)) => return write_reply(stream, Ok(serde_json::to_value(own)?)).await,
+        }
     }
 }
 
@@ -253,7 +312,15 @@ async fn handle(request: Request, services: &Services) -> DomainResult<Value> {
             let peer = network.connect_to_peer(parse_peer(&peer)?).await?;
             serde_json::to_value(peer.to_string())?
         }
-        Request::Send { .. } | Request::Watch => unreachable!("handled by the caller"),
+        Request::Send { .. } | Request::Get { .. } | Request::Share(_) | Request::Watch => {
+            unreachable!("handled by the caller")
+        }
+        Request::Unshare(file) => serde_json::to_value(transfers.unshare(&file).await?)?,
+        Request::Shared => serde_json::to_value(transfers.shared().await?)?,
+        Request::Search { text, from } => {
+            let from = parse_peers(&from)?;
+            serde_json::to_value(transfers.search(Query::Name(text), &from).await?)?
+        }
         Request::Transfers => serde_json::to_value(transfers.list())?,
         Request::Answer { id, accept } => transfers.answer(id, accept)?.into(),
         Request::Cancel(id) => transfers.cancel(id)?.into(),
@@ -353,12 +420,36 @@ pub async fn send_file(
     path: PathBuf,
     peer: String,
     cancelled: impl Future,
+    report: impl FnMut(&Transfer),
+) -> DomainResult<Transfer> {
+    follow(dir, Request::Send { path, peer }, cancelled, report).await
+}
+
+/// Have the node that is running in `dir` get a file from all peers that share it,
+/// including `from`, and share it as well if that is wanted. Otherwise this does the
+/// same as [`send_file`].
+pub async fn get_file(
+    dir: &Path,
+    file: String,
+    from: Vec<String>,
+    share: bool,
+    cancelled: impl Future,
+    report: impl FnMut(&Transfer),
+) -> DomainResult<Transfer> {
+    follow(dir, Request::Get { file, from, share }, cancelled, report).await
+}
+
+/// Start a transfer, and report every change until it has ended
+async fn follow(
+    dir: &Path,
+    request: Request,
+    cancelled: impl Future,
     mut report: impl FnMut(&Transfer),
 ) -> DomainResult<Transfer> {
     let Replies {
         mut reader,
         mut writer,
-    } = Replies::to(dir, Request::Send { path, peer }).await?;
+    } = Replies::to(dir, request).await?;
     let mut cancelled = pin!(cancelled);
 
     let id = {
@@ -369,10 +460,10 @@ pub async fn send_file(
                 // The transfer can have been started just now
                 let _ = writer.shutdown().await;
                 let id = started.await.map_err(|e| {
-                    format!("{e}. To see if the file is sent anyway, use: cipherstream transfers")
+                    format!("{e}. To see if it was started anyway, use: cipherstream transfers")
                 })?;
                 return Err(match id {
-                    Some(id) => cancel_sending(dir, id).await,
+                    Some(id) => stop_following(dir, id).await,
                     None => "Cancelled".into(),
                 });
             }
@@ -382,9 +473,9 @@ pub async fn send_file(
     loop {
         let transfer: Transfer = tokio::select! {
             transfer = next_reply(&mut reader) => transfer.map_err(|e| {
-                format!("{e}. If it still runs, it goes on sending the file as transfer {id}")
+                format!("{e}. If it still runs, it goes on with transfer {id}")
             })?,
-            _ = &mut cancelled => return Err(cancel_sending(dir, id).await),
+            _ = &mut cancelled => return Err(stop_following(dir, id).await),
         };
         report(&transfer);
         if transfer.state.has_ended() {
@@ -403,14 +494,42 @@ pub async fn start_sending(dir: &Path, path: PathBuf, peer: String) -> DomainRes
 }
 
 /// Cancel a transfer, and return what to tell the user about that
-async fn cancel_sending(dir: &Path, id: u64) -> Box<dyn Error + Send + Sync> {
+async fn stop_following(dir: &Path, id: u64) -> Box<dyn Error + Send + Sync> {
     match cancel_transfer(dir, id).await {
         Ok(()) => "Cancelled".into(),
         Err(e) => {
-            let hint = "To see if the file is still being sent, use: cipherstream transfers";
+            let hint = "To see if it still goes on, use: cipherstream transfers";
             format!("Failed to cancel transfer {id}: {e}. {hint}").into()
         }
     }
+}
+
+/// Have the node that is running in `dir` share a file with everybody. That is
+/// cancelled if this is dropped before it returns, unless it was done just then.
+pub async fn share_file(dir: &Path, path: PathBuf) -> DomainResult<OwnFile> {
+    let mut replies = Replies::to(dir, Request::Share(path)).await?;
+    loop {
+        if let Some(own) = next_reply(&mut replies.reader).await? {
+            return Ok(own);
+        }
+    }
+}
+
+/// Have the node that is running in `dir` stop sharing a file, given by its ID or
+/// its path
+pub async fn unshare_file(dir: &Path, file: String) -> DomainResult<OwnFile> {
+    send(dir, Request::Unshare(file)).await
+}
+
+/// Get the files that the node that is running in `dir` shares
+pub async fn shared_files(dir: &Path) -> DomainResult<Vec<OwnFile>> {
+    send(dir, Request::Shared).await
+}
+
+/// Have the node that is running in `dir` ask its peers, including `from`, for files
+/// with this text in their name
+pub async fn search(dir: &Path, text: String, from: Vec<String>) -> DomainResult<Vec<FoundFile>> {
+    send(dir, Request::Search { text, from }).await
 }
 
 /// Get the transfers of the node that is running in `dir`
@@ -493,7 +612,7 @@ impl Replies {
 mod tests {
     use super::*;
     use crate::file_transfer::{AcceptPolicy, TransferState};
-    use crate::infrastructure::{AppConfig, InMemoryEventPublisher};
+    use crate::infrastructure::AppConfig;
     use crate::node::Node;
     use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -507,9 +626,8 @@ mod tests {
         };
         config.network.bootstrap_peers.clear();
         config.network.local_discovery = false;
-        let publisher = Arc::new(InMemoryEventPublisher::new());
         let dir = DataDir::open(dir).unwrap();
-        Node::start(Arc::new(config), publisher, dir, AcceptPolicy::default())
+        Node::start(Arc::new(config), dir, AcceptPolicy::default())
             .await
             .unwrap()
     }
@@ -615,6 +733,22 @@ mod tests {
             assert_eq!(error, "Cancelled");
         }
         assert!(node.transfers().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sharing_ends_if_nobody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = start_node(dir.path()).await;
+        let file = dir.path().join("a.bin");
+        // Takes long to read, but no space
+        let size = 1 << 38;
+        std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let share = share_file(dir.path(), file);
+        let timeout = tokio::time::timeout(Duration::from_millis(200), share);
+        assert!(timeout.await.is_err());
+        assert!(shared_files(dir.path()).await.unwrap().is_empty());
+        // Otherwise this would wait until the file is read
+        drop(node);
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 //! Reading and judging the addresses of peers.
 
 use super::behaviour::Kademlia;
-use crate::core::traits::DomainResult;
+use crate::core::DomainResult;
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 
 /// Addresses kept per peer in the Kademlia routing table

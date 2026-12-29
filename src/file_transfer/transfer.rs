@@ -55,7 +55,11 @@ impl TransferState {
 pub struct Transfer {
     pub id: u64,
     pub direction: Direction,
+    /// Who sends or receives the file, or who has published it if our user has
+    /// asked for it
     pub peer: String,
+    /// How many peers we get the file from, if our user has asked for it
+    pub sources: Option<usize>,
     pub name: String,
     pub size: u64,
     /// How many bytes have been transferred, or hashed while preparing
@@ -86,6 +90,7 @@ mod tests {
             id: 1,
             direction: Direction::Receiving,
             peer: String::new(),
+            sources: None,
             name: "a.txt".into(),
             size: 0,
             done: 0,

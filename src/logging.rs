@@ -1,6 +1,6 @@
 //! Where the log goes, and how much of it there is.
 
-use cipherstream::core::traits::DomainResult;
+use cipherstream::DomainResult;
 use std::path::Path;
 use tracing_appender::{
     non_blocking::WorkerGuard,

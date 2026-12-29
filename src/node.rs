@@ -1,5 +1,5 @@
 use crate::control::ControlServer;
-use crate::core::traits::{DomainResult, EventPublisher};
+use crate::core::DomainResult;
 use crate::file_transfer::{AcceptPolicy, Transfers};
 use crate::infrastructure::{AppConfig, LibP2pNetworkService, data_dir::DataDir};
 use std::sync::Arc;
@@ -19,15 +19,13 @@ impl Node {
     /// `config.default_port`, and receives files that `policy` allows
     pub async fn start(
         config: Arc<AppConfig>,
-        event_publisher: Arc<dyn EventPublisher>,
         dir: DataDir,
         policy: AcceptPolicy,
     ) -> DomainResult<Self> {
         let port = config.default_port;
         let downloads = config.download_directory.clone();
         let dir = Arc::new(dir);
-        let network =
-            LibP2pNetworkService::with_data_dir(config, event_publisher, dir.clone()).await?;
+        let network = LibP2pNetworkService::with_data_dir(config, dir.clone()).await?;
         let network = Arc::new(network);
         // Before the first peer can connect and offer something
         let transfers = Transfers::start(network.clone(), dir.clone(), downloads, policy).await?;
@@ -53,7 +51,6 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infrastructure::InMemoryEventPublisher;
     use std::time::Duration;
 
     #[tokio::test]
@@ -67,9 +64,8 @@ mod tests {
         };
         config.network.bootstrap_peers.clear();
         config.network.local_discovery = false;
-        let publisher = Arc::new(InMemoryEventPublisher::new());
         let data_dir = DataDir::open(dir.path()).unwrap();
-        let node = Node::start(Arc::new(config), publisher, data_dir, Default::default())
+        let node = Node::start(Arc::new(config), data_dir, Default::default())
             .await
             .unwrap();
 

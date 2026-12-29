@@ -1,21 +1,16 @@
-//! Offers files to peers, and hands out what they request.
+//! Offers files to peers. What they request then is in `answering`.
 
-use super::super::files::{ChunkHashes, SourceFile, printable};
+use super::super::files::{ChunkHashes, SourceFile};
 use super::super::transfer::TransferState;
 use super::entries::Entry;
+use super::retries::Retries;
 use super::{Shared, blocking};
 use crate::infrastructure::network::RequestError;
-use crate::protocol::{ContentId, DataReply, DataRequest, Offer, OfferReply};
+use crate::protocol::{Offer, OfferReply, printable};
 use libp2p::{Multiaddr, PeerId};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::Instant;
 use tracing::info;
-
-/// How long to keep trying to reach a receiver without getting any further
-const RETRY_FOR: Duration = Duration::from_secs(5 * 60);
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// What the task that sends a file works with
 pub(super) struct Outgoing {
@@ -119,117 +114,5 @@ impl Outgoing {
             name: entry.transfer.name.clone(),
             size: entry.transfer.size,
         })
-    }
-}
-
-impl Shared {
-    pub(super) async fn answer_request(&self, peer: PeerId, request: DataRequest) -> DataReply {
-        let refuse = |reason: &str| DataReply::Refused(reason.into());
-        match request {
-            DataRequest::Withdraw(offer_id) => {
-                self.withdraw(peer, offer_id);
-                DataReply::Withdrawn
-            }
-            DataRequest::Hashes { file, page } => match self.source(peer, file, None) {
-                None => DataReply::NotOffered,
-                Some(source) => source
-                    .1
-                    .page(page as usize)
-                    .map_or_else(|| refuse("there are no such hashes"), DataReply::Data),
-            },
-            DataRequest::Chunk {
-                file,
-                index,
-                received,
-            } => {
-                let Some(source) = self.source(peer, file, Some(received)) else {
-                    return DataReply::NotOffered;
-                };
-                let read = move || source.0.read_chunk(&source.1, index as usize);
-                match blocking(read).await {
-                    Ok(Some(chunk)) => DataReply::Data(chunk),
-                    Ok(None) => refuse("the file has changed"),
-                    Err(_) => refuse("the sender can no longer read the file"),
-                }
-            }
-        }
-    }
-
-    /// Find a file that a peer requests from us, and note how much of it it has.
-    /// Whether we have a file is nobody's business unless we have offered it.
-    fn source(
-        &self,
-        peer: PeerId,
-        file: ContentId,
-        received: Option<u64>,
-    ) -> Option<Arc<(SourceFile, ChunkHashes)>> {
-        let mut entries = self.entries();
-        let entry = entries
-            .sending(peer, file)
-            .find(|entry| entry.source.is_some())?;
-        if let Some(received) = received {
-            entry.transfer.done = received.min(entry.transfer.size);
-        }
-        entry.requested();
-        let source = entry.source.clone();
-        drop(entries);
-        self.notify();
-        source
-    }
-}
-
-/// Decides when to try again to send a file, and when to give up
-#[derive(Default)]
-struct Retries {
-    /// How far the receiver has got
-    done: u64,
-    /// How often, and for how long, we have tried without getting any further
-    failures: u32,
-    wasted: Duration,
-}
-
-impl Retries {
-    /// How long to wait after an attempt that took up some time without success
-    fn next(&mut self, done: u64, wasted: Duration) -> Option<Duration> {
-        if done > self.done {
-            *self = Self {
-                done,
-                ..Self::default()
-            };
-        } else {
-            self.wasted += wasted;
-        }
-        if self.wasted > RETRY_FOR {
-            return None;
-        }
-        let delay = FIRST_RETRY * 2_u32.saturating_pow(self.failures);
-        let delay = delay.min(MAX_RETRY_DELAY);
-        self.failures += 1;
-        self.wasted += delay;
-        Some(delay)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sending_is_given_up_unless_there_is_progress() {
-        let second = Duration::from_secs(1);
-        let mut retries = Retries::default();
-        assert_eq!(retries.next(0, second), Some(FIRST_RETRY));
-        assert_eq!(retries.next(0, second), Some(2 * FIRST_RETRY));
-        // Progress starts it all over
-        assert_eq!(retries.next(1, second), Some(FIRST_RETRY));
-        // Which reporting the same again does not
-        let delays: Vec<_> = std::iter::from_fn(|| retries.next(1, second)).collect();
-        assert!(delays.iter().all(|delay| *delay <= MAX_RETRY_DELAY));
-        let waited: Duration = delays.iter().sum();
-        assert!(waited > RETRY_FOR / 2 && waited <= RETRY_FOR + MAX_RETRY_DELAY);
-
-        // One long attempt that leads nowhere is enough
-        assert_eq!(Retries::default().next(0, 2 * RETRY_FOR), None);
-        assert!(Retries::default().next(1, 2 * RETRY_FOR).is_some());
     }
 }

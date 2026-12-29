@@ -4,20 +4,16 @@ mod logging;
 mod ui;
 
 use cipherstream::{
-    application::ApplicationService,
-    control,
-    core::traits::{DomainResult, NetworkService},
+    AppConfig, DomainResult, LibP2pNetworkService, control,
     file_transfer::AcceptPolicy,
-    infrastructure::{
-        AppConfig, InMemoryEventPublisher, LibP2pNetworkService, data_dir::DataDir,
-        network::NetworkEvent,
-    },
+    infrastructure::{data_dir::DataDir, network::NetworkEvent},
     node::Node,
+    protocol::ContentId,
 };
 use clap::Parser;
 use cli::{Cli, Commands, StartOptions};
-use console::Progress;
-use std::path::Path;
+use console::{Progress, format_size};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +55,17 @@ async fn run(cli: Cli) -> DomainResult<()> {
             }
         }
         Commands::Send { file, to } => send_file(data_dir, &file, to).await?,
+        Commands::Share { files } => share_files(data_dir, files).await?,
+        Commands::Unshare { file } => unshare_file(data_dir, file).await?,
+        Commands::Shared => {
+            let files = control::shared_files(data_dir).await?;
+            console::print_shared(&files);
+        }
+        Commands::Search { text, from } => {
+            let files = control::search(data_dir, text, from).await?;
+            console::print_found(&files);
+        }
+        Commands::Get { file, from, share } => get_file(data_dir, file, from, share).await?,
         Commands::Transfers => {
             let transfers = control::transfers(data_dir).await?;
             console::print_transfers(&transfers);
@@ -120,19 +127,17 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
         config.network.bootstrap_peers.clear();
     }
 
-    // Initialize application service
-    let app_service = ApplicationService::new(config).await?;
+    config.validate()?;
+    config.ensure_directories()?;
     info!("Using data directory: {}", data_dir.display());
 
-    let event_publisher = Arc::new(InMemoryEventPublisher::new());
     let policy = AcceptPolicy {
         everyone: options.accept_all,
         peers: options.accept_from.into_iter().collect(),
         ask: interactive || console::can_ask(),
     };
     let ask = policy.ask && !interactive;
-    let config = app_service.config.clone();
-    let node = Node::start(config, event_publisher, dir, policy).await?;
+    let node = Node::start(Arc::new(config), dir, policy).await?;
     info!("Node started on port {}", port);
 
     // Returning, rather than being killed, flushes the log file
@@ -167,7 +172,43 @@ async fn send_file(data_dir: &Path, file: &Path, peer: String) -> DomainResult<(
     let interrupted = tokio::signal::ctrl_c();
     let end = control::send_file(data_dir, path, peer, interrupted, report).await;
     drop(progress);
-    console::report_sent(&end?)
+    console::report_end(&end?)
+}
+
+async fn share_files(data_dir: &Path, files: Vec<PathBuf>) -> DomainResult<()> {
+    for file in files {
+        let path = std::path::absolute(file)?;
+        let own = control::share_file(data_dir, path).await?;
+        println!("Sharing {} ({})", own.name, format_size(own.size));
+        println!("To get it, use: cipherstream get {}", own.file);
+    }
+    Ok(())
+}
+
+/// Stop sharing `file`, which is the ID of one or the path to one
+async fn unshare_file(data_dir: &Path, file: String) -> DomainResult<()> {
+    let file = match ContentId::from_hex(&file) {
+        Some(_) => file,
+        None => std::path::absolute(&file)?.display().to_string(),
+    };
+    let own = control::unshare_file(data_dir, file).await?;
+    println!("Stopped sharing {}", own.name);
+    Ok(())
+}
+
+/// Have the running node get a file, and show the progress until it is there
+async fn get_file(
+    data_dir: &Path,
+    file: String,
+    from: Vec<String>,
+    share: bool,
+) -> DomainResult<()> {
+    let mut progress = Progress::new();
+    let report = |transfer: &_| progress.show(transfer);
+    let interrupted = tokio::signal::ctrl_c();
+    let end = control::get_file(data_dir, file, from, share, interrupted, report).await;
+    drop(progress);
+    console::report_end(&end?)
 }
 
 /// Look for peers with a network of its own, so this needs no running node
@@ -179,12 +220,11 @@ async fn discover(duration_secs: u64, port: u16) -> DomainResult<()> {
         default_port: port,
         ..AppConfig::default()
     };
-    let event_publisher = Arc::new(InMemoryEventPublisher::new());
-    let network_service = LibP2pNetworkService::new(Arc::new(config), event_publisher)
+    let network_service = LibP2pNetworkService::new(Arc::new(config))
         .await
         .map_err(|e| format!("Failed to create network service: {}", e))?;
 
-    network_service.start_listening(port).await?;
+    network_service.start(port).await?;
 
     let events = network_service
         .collect_events_for(Duration::from_secs(duration_secs))

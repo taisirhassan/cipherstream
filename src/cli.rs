@@ -38,6 +38,45 @@ pub enum Commands {
         #[arg(short, long, value_name = "PEER")]
         to: String,
     },
+    /// Share files with everybody: any peer that connects to the running node can
+    /// find and get them, without asking. They stay where they are, and are shared
+    /// until they are changed, removed or unshared.
+    Share {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Stop sharing a file
+    Unshare {
+        /// Path or ID of the file, as listed by "shared"
+        file: String,
+    },
+    /// List the files that the running node shares
+    Shared,
+    /// Find files that connected peers share. Each peer tells about 256 files at
+    /// most, so search for a part of the name if one shares more.
+    Search {
+        /// Part of the name, in upper or lower case. [default: any name]
+        #[arg(default_value = "", hide_default_value = true)]
+        text: String,
+
+        /// Also ask this peer, given by its ID or address (repeatable)
+        #[arg(short, long, value_name = "PEER")]
+        from: Vec<String>,
+    },
+    /// Get a file from all peers that share it, at the same time
+    Get {
+        /// ID of the file, as listed by "search"
+        #[arg(value_name = "ID")]
+        file: String,
+
+        /// Also ask this peer, given by its ID or address (repeatable)
+        #[arg(short, long, value_name = "PEER")]
+        from: Vec<String>,
+
+        /// Then share the file with everybody as well
+        #[arg(long)]
+        share: bool,
+    },
     /// List the files that are being sent and received, and recent ones
     Transfers,
     /// Accept a file that another peer wants to send

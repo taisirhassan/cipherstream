@@ -9,11 +9,10 @@ mod swarm;
 
 pub use self::addresses::parse_peer;
 use self::behaviour::build_swarm;
-use self::swarm::{NetworkCommand, Outcome, Reply, SwarmTask, publish_domain_events};
-use crate::core::traits::{DomainResult, EventPublisher, NetworkService};
+use self::swarm::{NetworkCommand, Outcome, Reply, SwarmTask};
+use crate::core::DomainResult;
 use crate::infrastructure::{config::AppConfig, data_dir::DataDir};
 use crate::protocol::{DataReply, DataRequest, Offer, OfferReply};
-use async_trait::async_trait;
 use libp2p::{Multiaddr, PeerId, identity, multiaddr::Protocol, request_response::ResponseChannel};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -22,14 +21,13 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tracing::{info, warn};
 
-/// How many unread events are kept. Beyond that, network events push out the
-/// oldest one, and domain events are dropped.
+/// How many unread events are kept. Beyond that, new ones push out the oldest.
 const EVENT_BUFFER: usize = 1024;
 
 /// Requests from other peers that wait to be handled. More are dropped.
 const REQUEST_BUFFER: usize = 256;
 
-/// Network events internal to the service
+/// What happens on the network, see [`LibP2pNetworkService::collect_events_for`]
 #[derive(Debug, Clone)]
 pub enum NetworkEvent {
     /// A peer was found, but there is not necessarily a connection to it
@@ -96,26 +94,17 @@ pub struct LibP2pNetworkService {
 
 impl LibP2pNetworkService {
     /// Create a network service with a new identity, so with a new peer ID
-    pub async fn new(
-        config: Arc<AppConfig>,
-        event_publisher: Arc<dyn EventPublisher>,
-    ) -> DomainResult<Self> {
-        let identity = identity::Keypair::generate_ed25519();
-        Self::build(config, event_publisher, identity, None)
+    pub async fn new(config: Arc<AppConfig>) -> DomainResult<Self> {
+        Self::build(config, identity::Keypair::generate_ed25519(), None)
     }
 
     /// Create a network service with the identity that is kept in `dir`
-    pub async fn with_data_dir(
-        config: Arc<AppConfig>,
-        event_publisher: Arc<dyn EventPublisher>,
-        dir: Arc<DataDir>,
-    ) -> DomainResult<Self> {
-        Self::build(config, event_publisher, dir.identity()?, Some(dir))
+    pub async fn with_data_dir(config: Arc<AppConfig>, dir: Arc<DataDir>) -> DomainResult<Self> {
+        Self::build(config, dir.identity()?, Some(dir))
     }
 
     fn build(
         config: Arc<AppConfig>,
-        event_publisher: Arc<dyn EventPublisher>,
         local_key: identity::Keypair,
         data_dir: Option<Arc<DataDir>>,
     ) -> DomainResult<Self> {
@@ -125,12 +114,10 @@ impl LibP2pNetworkService {
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = broadcast::channel(EVENT_BUFFER);
-        let (domain_event_tx, domain_event_rx) = mpsc::channel(EVENT_BUFFER);
         let (request_tx, request_rx) = mpsc::channel(REQUEST_BUFFER);
 
-        let task = SwarmTask::new(swarm, event_tx, domain_event_tx, request_tx, data_dir);
+        let task = SwarmTask::new(swarm, event_tx, request_tx, data_dir);
         tokio::spawn(task.run(command_rx));
-        tokio::spawn(publish_domain_events(domain_event_rx, event_publisher));
 
         Ok(Self {
             command_tx,
@@ -167,7 +154,8 @@ impl LibP2pNetworkService {
             .await
     }
 
-    /// Get data of a file that a peer has offered, or withdraw our own offer
+    /// Search for files that a peer shares, get data of one that it shares or has
+    /// offered, or withdraw our own offer
     pub async fn request_data(
         &self,
         peer_id: PeerId,
@@ -302,54 +290,21 @@ impl LibP2pNetworkService {
     }
 }
 
-#[async_trait]
-impl NetworkService for LibP2pNetworkService {
-    async fn start_listening(&self, port: u16) -> DomainResult<()> {
-        self.start(port).await
-    }
-
-    async fn send_message(
-        &self,
-        peer_id: &crate::core::domain::PeerId,
-        message: Vec<u8>,
-    ) -> DomainResult<()> {
-        // The only general-purpose channel is gossipsub, which would hand a
-        // message meant for one peer to every subscriber.
-        Err(format!(
-            "Cannot send {} bytes to {}: direct messages are not supported yet",
-            message.len(),
-            peer_id.as_str()
-        )
-        .into())
-    }
-
-    async fn broadcast_message(&self, message: Vec<u8>) -> DomainResult<()> {
-        self.publish_message("cipherstream-broadcast", message)
-            .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::behaviour::MAX_DATA_STREAMS;
+    use super::swarm::MAX_ANSWERS;
     use super::*;
-    use crate::core::{domain::DomainEvent, traits::EventHandler};
-    use crate::infrastructure::events::InMemoryEventPublisher;
-    use crate::protocol::ContentId;
+    use crate::protocol::{ContentId, Query};
+    use futures::stream::{FuturesUnordered, StreamExt};
     use std::collections::HashMap;
-    use std::sync::{OnceLock, Weak};
 
     /// A node that does not look for others, such as those of other tests
-    async fn offline_node_with(publisher: InMemoryEventPublisher) -> LibP2pNetworkService {
+    async fn offline_node() -> LibP2pNetworkService {
         let mut config = AppConfig::default();
         config.network.bootstrap_peers.clear();
         config.network.local_discovery = false;
-        LibP2pNetworkService::new(Arc::new(config), Arc::new(publisher))
-            .await
-            .unwrap()
-    }
-
-    async fn offline_node() -> LibP2pNetworkService {
-        offline_node_with(InMemoryEventPublisher::new()).await
+        LibP2pNetworkService::new(Arc::new(config)).await.unwrap()
     }
 
     /// Start `node` on a free port and return its loopback address
@@ -388,53 +343,6 @@ mod tests {
         };
         let error = second.start(port).await.unwrap_err();
         assert!(error.to_string().contains("in use"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn event_handlers_can_call_the_network_service() {
-        /// Starts listening when it handles an event, and reports the result
-        struct Reentrant {
-            // The service owns its handlers, so this has to be a weak reference
-            // for the service to ever be dropped
-            node: Arc<OnceLock<Weak<LibP2pNetworkService>>>,
-            done: mpsc::UnboundedSender<bool>,
-        }
-
-        #[async_trait]
-        impl EventHandler for Reentrant {
-            async fn handle_event(&self, _: DomainEvent) -> DomainResult<()> {
-                // Other nodes on the network can cause events before we are ready
-                if let Some(node) = self.node.get().and_then(Weak::upgrade) {
-                    self.done.send(node.start(0).await.is_ok())?;
-                }
-                Ok(())
-            }
-        }
-
-        let node = Arc::new(OnceLock::new());
-        let (done, mut results) = mpsc::unbounded_channel();
-        let publisher = InMemoryEventPublisher::new();
-        publisher
-            .subscribe(Box::new(Reentrant {
-                node: node.clone(),
-                done,
-            }))
-            .unwrap();
-        let service = Arc::new(offline_node_with(publisher).await);
-        let addr = listen(&service).await;
-        assert!(node.set(Arc::downgrade(&service)).is_ok());
-
-        let other = offline_node().await;
-        other.connect_to_peer(addr).await.unwrap();
-        let started = tokio::time::timeout(Duration::from_secs(20), results.recv()).await;
-        assert_eq!(started.expect("the handler is stuck"), Some(true));
-
-        // Without the service there is nothing left to publish events, so the
-        // handler has to be dropped, which closes this channel
-        drop(service);
-        let closed = async { while results.recv().await.is_some() {} };
-        let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
-        closed.expect("the handler outlives the service");
     }
 
     #[tokio::test]
@@ -526,6 +434,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_some_requests_are_answered_at_a_time() {
+        let node = offline_node().await;
+        let addr = listen(&node).await;
+        let mut requests = node.take_requests().unwrap();
+        // One peer cannot make that many
+        let mut peers = Vec::new();
+        for _ in 0..=MAX_ANSWERS / MAX_DATA_STREAMS {
+            let peer = offline_node().await;
+            peer.connect_to_peer(addr.clone()).await.unwrap();
+            peers.push(peer);
+        }
+        let id = node.local_peer_id();
+        let request = |i: usize| {
+            let request = DataRequest::Search(Query::Name(i.to_string()));
+            peers[i % peers.len()].request_data(id, request)
+        };
+
+        let mut replies: FuturesUnordered<_> = (0..MAX_ANSWERS + 5).map(request).collect();
+        let mut channels = Vec::new();
+        let mut dropped = 0;
+        while channels.len() < MAX_ANSWERS || dropped < 5 {
+            tokio::select! {
+                Some(IncomingRequest::Data(_, _, channel)) = requests.recv() => {
+                    channels.push(channel);
+                }
+                Some(reply) = replies.next() => {
+                    assert!(matches!(reply, Err(RequestError::Lost(_))));
+                    dropped += 1;
+                }
+            }
+        }
+        assert_eq!((channels.len(), dropped), (MAX_ANSWERS, 5));
+        // Offers can still be cancelled
+        let answer = async {
+            let request = requests.recv().await;
+            let Some(IncomingRequest::Data(_, DataRequest::Withdraw(7), channel)) = request else {
+                panic!("not cancelled");
+            };
+            node.reply_with_data(channel, DataReply::Withdrawn);
+        };
+        let withdraw = peers[0].request_data(id, DataRequest::Withdraw(7));
+        let (reply, ()) = tokio::join!(withdraw, answer);
+        assert_eq!(reply.unwrap(), DataReply::Withdrawn);
+
+        // Both an answer and the lack of one make room for others
+        for (i, channel) in channels.into_iter().enumerate() {
+            if i % 2 == 0 {
+                node.reply_with_data(channel, DataReply::Withdrawn);
+            }
+        }
+        while replies.next().await.is_some() {}
+        for _ in 0..2 {
+            let mut replies: FuturesUnordered<_> = (0..MAX_ANSWERS).map(request).collect();
+            while !replies.is_empty() {
+                tokio::select! {
+                    Some(IncomingRequest::Data(_, _, channel)) = requests.recv() => {
+                        node.reply_with_data(channel, DataReply::Withdrawn);
+                    }
+                    Some(reply) = replies.next() => assert_eq!(reply.unwrap(), DataReply::Withdrawn),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn connecting_reports_failures() {
         let (node, other) = (offline_node().await, offline_node().await);
         let addr = listen(&other).await;
@@ -601,26 +574,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_messages_are_refused_rather_than_broadcast() {
-        let node = offline_node().await;
-        let peer = crate::core::domain::PeerId::new("someone".into());
-        assert!(node.send_message(&peer, b"secret".to_vec()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_libp2p_network_service_creation() {
-        let config = Arc::new(crate::infrastructure::config::AppConfig::default());
-        let event_publisher = Arc::new(InMemoryEventPublisher::new());
-
-        let network_service = LibP2pNetworkService::new(config, event_publisher).await;
-        assert!(network_service.is_ok());
-
-        if let Ok(service) = network_service {
-            println!(
-                "LibP2P service created with peer ID: {}",
-                service.local_peer_id()
-            );
-        }
+    async fn the_default_configuration_works() {
+        let service = LibP2pNetworkService::new(Arc::default()).await;
+        assert!(service.is_ok());
     }
 
     #[tokio::test]

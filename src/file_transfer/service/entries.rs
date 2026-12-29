@@ -3,7 +3,7 @@
 use super::super::files::{ChunkHashes, SourceFile};
 use super::super::history::History;
 use super::super::transfer::{Direction, Transfer, TransferState};
-use crate::core::traits::DomainResult;
+use crate::core::DomainResult;
 use crate::protocol::{ContentId, Offer, OfferId, OfferReply};
 use libp2p::{PeerId, request_response::ResponseChannel};
 use std::collections::{BTreeMap, VecDeque};
@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-/// Transfers that have ended are listed until there are more than this
+/// When a transfer starts, the oldest ones that have ended are forgotten, so that
+/// there are no more than this together with the new one
 const MAX_ENDED: usize = 100;
 
 pub(super) struct Entries {
@@ -31,7 +32,10 @@ pub(super) struct Entries {
 
 pub(super) struct Entry {
     pub(super) transfer: Transfer,
+    /// Who sends or receives the file. This is us if our user has asked for it.
     pub(super) peer: PeerId,
+    /// Chosen by the sender. If our user has asked for the file, there is no offer,
+    /// and this means nothing.
     pub(super) offer_id: OfferId,
     /// Unknown until a file to send has been hashed
     pub(super) file: Option<ContentId>,
@@ -115,12 +119,13 @@ impl Entries {
         // Those with a task may still have to clean up
         let ended = |entry: &Entry| entry.transfer.state.has_ended() && !entry.is_receiving();
         let count = self.by_id.values().filter(|entry| ended(entry)).count();
-        let oldest = self.by_id.iter().find(|(_, entry)| ended(entry));
-        if count >= MAX_ENDED
-            && let Some((&id, _)) = oldest
-        {
-            self.by_id.remove(&id);
-        }
+        // The oldest ones, and room for this one
+        let mut excess = (count + 1).saturating_sub(MAX_ENDED);
+        self.by_id.retain(|_, entry| {
+            let remove = excess > 0 && ended(entry);
+            excess -= usize::from(remove);
+            !remove
+        });
 
         let entry = Entry {
             transfer,
@@ -213,6 +218,8 @@ impl Entries {
     pub(super) fn record(&mut self, id: u64, reply: &OfferReply) {
         if let Some(entry) = self.by_id.get(&id)
             && let Some(file) = entry.file
+            // Otherwise nobody has offered it
+            && entry.transfer.sources.is_none()
             // This is no answer, as the file can be offered again
             && *reply != OfferReply::Interrupted
         {
@@ -277,11 +284,35 @@ mod tests {
             id: 0,
             direction,
             peer: String::new(),
+            sources: None,
             name: "a.txt".into(),
             size: 0,
             done: 0,
             state,
             path: None,
+        }
+    }
+
+    #[test]
+    fn only_so_many_ended_transfers_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = open_entries(dir.path());
+        let add = |entries: &mut Entries, state| {
+            let transfer = transfer(Direction::Sending, state);
+            entries.add(transfer, PeerId::random(), 0).unwrap()
+        };
+        let waiting = add(&mut entries, TransferState::Waiting);
+        // Many can end at the same time
+        for _ in 0..MAX_ENDED + 20 {
+            add(&mut entries, TransferState::Active);
+        }
+        for entry in entries.by_id.values_mut().skip(1) {
+            entry.transfer.state = TransferState::Done;
+        }
+        let last = add(&mut entries, TransferState::Done);
+        assert_eq!(entries.by_id.len(), 1 + MAX_ENDED);
+        for id in [waiting, last - 1, last] {
+            assert!(entries.by_id.contains_key(&id), "{id}");
         }
     }
 

@@ -4,22 +4,33 @@
 //! `sending`. The receiver decides, fetches the chunks it does not have yet, and
 //! verifies them, see `receiving`. The messages are in [`crate::protocol`].
 //!
-//! This is what both have in common: the list of transfers, and how many of them
-//! may be under way.
+//! Files can also be shared with everybody, see `sharing`. Others find them with
+//! `search`, and get them as in `getting`.
+//!
+//! This is what all of that has in common: the list of transfers, and how many of
+//! them may be under way.
 
+mod answering;
 mod entries;
+mod getting;
 mod receiving;
+mod retries;
+mod search;
 mod sending;
+mod sharing;
 
 use self::entries::{Entries, Entry, Event, Stop};
+pub use self::search::{FoundFile, MAX_FOUND};
 use self::sending::Outgoing;
-use super::files::{Downloads, SourceFile, check_name, printable};
+pub use self::sharing::OwnFile;
+use super::files::{Downloads, SourceFile};
 use super::history::History;
+use super::index::Index;
 use super::transfer::{AcceptPolicy, Direction, Transfer, TransferState};
-use crate::core::traits::DomainResult;
+use crate::core::DomainResult;
 use crate::infrastructure::data_dir::DataDir;
-use crate::infrastructure::network::{IncomingRequest, LibP2pNetworkService};
-use crate::protocol::{DataRequest, MAX_DOWNLOADS_PER_PEER, MAX_OFFERS};
+use crate::infrastructure::network::{IncomingRequest, LibP2pNetworkService, RequestError};
+use crate::protocol::{DataRequest, MAX_DOWNLOADS, MAX_OFFERS, check_name, printable};
 use libp2p::Multiaddr;
 use std::io;
 use std::path::PathBuf;
@@ -28,9 +39,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-/// How many files are downloaded at a time. The others wait. One peer cannot
-/// keep all others waiting.
-const MAX_DOWNLOADS: usize = 8;
+/// How many of the [`MAX_DOWNLOADS`] can be files that the same peer offers, so
+/// that it cannot keep all others waiting
+const MAX_DOWNLOADS_PER_PEER: usize = 4;
 
 /// How often to look for files that nobody is going to continue
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -51,16 +62,23 @@ impl Transfers {
         policy: AcceptPolicy,
     ) -> DomainResult<Self> {
         let downloads = open_downloads(download_dir).await?;
-        let history = blocking(move || History::open(data_dir))
+        let dir = data_dir.clone();
+        let history = blocking(move || History::open(dir))
             .await
             .map_err(|e| format!("Failed to read the earlier transfers: {e}"))?;
+        let dir = data_dir.clone();
+        let index = blocking(move || Index::open(dir))
+            .await
+            .map_err(|e| format!("Failed to read which files are shared: {e}"))?;
         // Last, as this cannot be done again if something else fails
         let requests = network
             .take_requests()
             .ok_or("Something else handles the file transfers already")?;
         let shared = Arc::new(Shared {
             network,
+            data_dir,
             downloads,
+            index: Arc::new(index),
             policy,
             entries: Mutex::new(Entries::new(history)),
             changed: watch::Sender::new(()),
@@ -95,6 +113,7 @@ impl Transfers {
             id: 0,
             direction: Direction::Sending,
             peer: peer.to_string(),
+            sources: None,
             name,
             size: source.size(),
             done: 0,
@@ -177,7 +196,14 @@ impl Transfers {
                     let (network, peer) = (self.shared.network.clone(), entry.peer);
                     let request = DataRequest::Withdraw(entry.offer_id);
                     entries.spawn(id, async move {
-                        let _ = network.request_data(peer, request).await;
+                        // It can be lost, or the receiver can be too busy
+                        for seconds in [1, 2, 4, 8, 16] {
+                            let reply = network.request_data(peer, request.clone()).await;
+                            let Err(RequestError::Lost(_)) = reply else {
+                                return;
+                            };
+                            tokio::time::sleep(Duration::from_secs(seconds)).await;
+                        }
                     });
                 }
             }
@@ -222,7 +248,9 @@ impl Drop for Attendant {
 /// What all tasks of the transfers work with
 struct Shared {
     network: Arc<LibP2pNetworkService>,
+    data_dir: Arc<DataDir>,
     downloads: Arc<Downloads>,
+    index: Arc<Index>,
     policy: AcceptPolicy,
     entries: Mutex<Entries>,
     changed: watch::Sender<()>,

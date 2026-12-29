@@ -70,7 +70,7 @@ fn cipherstream(dir: &Path) -> Command {
     command.current_dir(dir).args(["--data-dir", "."]);
     // Otherwise nodes ask questions in the terminal that the tests are run in
     command.stdin(Stdio::null());
-    // The caller's settings could name a real database, or change the log
+    // The caller's settings could change the log
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("CIPHERSTREAM_") {
             command.env_remove(name);
@@ -186,6 +186,59 @@ fn commands_use_the_running_node() {
     assert!(transfers.contains(&received), "{transfers}");
     let transfers = run(second, &["transfers"]).unwrap();
     assert!(transfers.contains("refused: the receiver"), "{transfers}");
+}
+
+#[test]
+fn files_can_be_shared_and_got() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (first, second) = (first.path(), second.path());
+    let node = TestNode::start(first, &[]);
+    let id = node.wait_for("Local peer id: ");
+    node.wait_for("Node started on port");
+    let other = TestNode::start(second, &[]);
+    other.wait_for("Node started on port");
+    let address = address_of(first);
+
+    assert_eq!(
+        run(first, &["shared"]).unwrap().trim(),
+        "No files are shared"
+    );
+    fs::write(first.join("a.txt"), "hello").unwrap();
+    fs::write(first.join("b.txt"), "world").unwrap();
+    let error = run(first, &["share", "c.txt"]).unwrap_err();
+    assert!(error.contains("c.txt"), "{error}");
+    let shared = run(first, &["share", "a.txt", "b.txt"]).unwrap();
+    assert!(shared.starts_with("Sharing a.txt (5 B)\n"), "{shared}");
+    let line = shared.lines().nth(1).unwrap();
+    let (_, file) = line.split_once("cipherstream get ").unwrap();
+    let shared = run(first, &["shared"]).unwrap();
+    assert!(
+        shared.contains(file) && shared.contains("b.txt"),
+        "{shared}"
+    );
+
+    let found = run(second, &["search", "c.txt", "--from", &address]).unwrap();
+    assert_eq!(found.trim(), "No files found");
+    let found = run(second, &["search", "A.TXT", "--from", &address]).unwrap();
+    assert!(found.contains(file) && !found.contains("b.txt"), "{found}");
+    let error = run(second, &["get", "a.txt"]).unwrap_err();
+    assert!(error.contains("not the ID of a file"), "{error}");
+    let got = run(second, &["get", file, "--share"]).unwrap();
+    let expected = format!("Received a.txt (5 B), published by {id}\n");
+    let path = got.strip_prefix(&expected).unwrap().trim();
+    assert_eq!(fs::read_to_string(second.join(path)).unwrap(), "hello");
+    let transfers = run(second, &["transfers"]).unwrap();
+    let publisher = format!("published by {id}");
+    assert!(transfers.contains(&publisher), "{transfers}");
+    let shared = run(second, &["shared"]).unwrap();
+    assert!(shared.contains(&publisher), "{shared}");
+
+    // Both a path and an ID will do
+    let done = "Stopped sharing a.txt";
+    assert_eq!(run(first, &["unshare", "a.txt"]).unwrap().trim(), done);
+    assert_eq!(run(second, &["unshare", file]).unwrap().trim(), done);
+    let error = run(second, &["get", file]).unwrap_err();
+    assert!(error.contains("None of the peers"), "{error}");
 }
 
 #[test]

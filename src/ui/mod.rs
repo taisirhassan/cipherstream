@@ -4,7 +4,7 @@ mod app;
 mod view;
 
 use app::{Action, App, Outcome};
-use cipherstream::{control, core::traits::DomainResult};
+use cipherstream::{DomainResult, control};
 use ratatui::{
     DefaultTerminal,
     crossterm::{

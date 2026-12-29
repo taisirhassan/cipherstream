@@ -1,19 +1,24 @@
 //! Transfers files between real nodes in this process.
 
 use cipherstream::{
-    AppConfig, InMemoryEventPublisher, LibP2pNetworkService,
+    AppConfig, LibP2pNetworkService,
     file_transfer::{
-        AcceptPolicy, Direction, Transfer, TransferState, Transfers,
+        AcceptPolicy, Direction, FoundFile, Transfer, TransferState, Transfers,
         files::{ChunkHashes, SourceFile},
     },
     infrastructure::{data_dir::DataDir, network::IncomingRequest},
     node::Node,
-    protocol::{CHUNK_SIZE, ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferReply},
+    protocol::{
+        CHUNK_SIZE, ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferReply, Query,
+        SharedFile,
+    },
 };
-use libp2p::{Multiaddr, multiaddr::Protocol};
+use libp2p::{Multiaddr, identity::Keypair, multiaddr::Protocol};
 use std::cell::Cell;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -66,9 +71,8 @@ impl Peer {
             tokio::time::sleep(Duration::from_millis(10)).await;
             data_dir = DataDir::open(dir.path());
         }
-        let publisher = Arc::new(InMemoryEventPublisher::new());
         let config = config(dir.path(), port);
-        let node = Node::start(config, publisher, data_dir.unwrap(), policy);
+        let node = Node::start(config, data_dir.unwrap(), policy);
         let node = node.await.unwrap();
         let addr = address(node.network()).await;
         Self { node, addr, dir }
@@ -98,6 +102,24 @@ impl Peer {
     async fn send(&self, path: &Path, to: &Peer) -> u64 {
         let transfer = self.transfers().send(path.into(), to.addr.clone());
         transfer.await.unwrap()
+    }
+
+    fn id(&self) -> String {
+        self.node.network().local_peer_id().to_string()
+    }
+
+    async fn search(&self, name: &str, from: &[&Peer]) -> Vec<FoundFile> {
+        let from: Vec<_> = from.iter().map(|peer| peer.addr.clone()).collect();
+        let found = self.transfers().search(Query::Name(name.into()), &from);
+        found.await.unwrap()
+    }
+
+    /// Get a shared file, given by its ID
+    async fn get(&self, file: &str, from: &[&Peer]) -> Result<u64, String> {
+        let from = from.iter().map(|peer| peer.addr.clone()).collect();
+        let file = ContentId::from_hex(file).unwrap();
+        let id = self.transfers().get_shared(file, from, false).await;
+        id.map_err(|e| e.to_string())
     }
 
     /// Wait until a transfer is in a state, or fail if it ends in another one
@@ -508,17 +530,22 @@ async fn only_files_can_be_sent() {
 /// A peer that does not follow the rules
 struct Attacker {
     network: LibP2pNetworkService,
+    /// What it claims to share, whatever it is asked for
+    shared: Vec<SharedFile>,
     _dir: TempDir,
 }
 
 impl Attacker {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let publisher = Arc::new(InMemoryEventPublisher::new());
-        let network = LibP2pNetworkService::new(config(dir.path(), 0), publisher);
+        let network = LibP2pNetworkService::new(config(dir.path(), 0));
         let network = network.await.unwrap();
         network.start(0).await.unwrap();
-        Self { network, _dir: dir }
+        Self {
+            network,
+            shared: Vec::new(),
+            _dir: dir,
+        }
     }
 
     async fn offer(&self, victim: &Peer, offer: Offer) -> OfferReply {
@@ -539,6 +566,7 @@ impl Attacker {
                     }
                     DataRequest::Chunk { .. } => chunk(),
                     DataRequest::Withdraw(_) => DataReply::Withdrawn,
+                    DataRequest::Search(_) => DataReply::Files(self.shared.clone()),
                 };
                 self.network.reply_with_data(channel, reply);
             }
@@ -594,6 +622,319 @@ async fn malicious_offers_are_refused() {
     assert!(victim.downloads().is_empty());
     // Nor does anything useless stay
     assert!(victim.partial_downloads().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_files_can_be_found_and_got_without_asking() {
+    let nobody = AcceptPolicy::default;
+    let (sharer, other) = (Peer::start(nobody()).await, Peer::start(nobody()).await);
+    let contents = contents(3 * CHUNK_SIZE + 1);
+    let path = sharer.file("Holiday Ünï.bin", &contents);
+    let own = sharer.transfers().share(path.clone()).await.unwrap();
+    let hidden = sharer.file("secret.txt", b"secret");
+    let own_id = sharer.id();
+    assert_eq!((&own.publisher, own.size), (&own_id, contents.len() as u64));
+    assert_eq!(
+        sharer.transfers().shared().await.unwrap(),
+        slice::from_ref(&own)
+    );
+
+    // Not connected yet
+    assert!(other.search("", &[]).await.is_empty());
+    let found = other.search("ünï", &[&sharer]).await;
+    let expected = FoundFile {
+        file: own.file.clone(),
+        name: own.name.clone(),
+        size: own.size,
+        publisher: own_id.clone(),
+        peers: 1,
+    };
+    assert_eq!(found, slice::from_ref(&expected));
+    // From here on we are
+    assert_eq!(other.search("", &[]).await, [expected]);
+    assert!(other.search("secret", &[]).await.is_empty());
+    let (_, secret) = identify(&fs::read(hidden).unwrap());
+    assert!(other.get(&secret.to_hex(), &[&sharer]).await.is_err());
+
+    let id = other.get(&own.file, &[]).await.unwrap();
+    let end = other.end_of(id).await;
+    assert_eq!(end.state, TransferState::Done);
+    assert_eq!((end.peer, end.sources), (own_id, Some(1)));
+    assert!(fs::read(end.path.unwrap()).unwrap() == contents);
+    // Nobody has asked for that
+    assert!(other.transfers().shared().await.unwrap().is_empty());
+
+    // The path is enough
+    let path = path.display().to_string();
+    assert_eq!(sharer.transfers().unshare(&path).await.unwrap(), own);
+    assert!(sharer.transfers().unshare(&path).await.is_err());
+    assert!(other.search("", &[]).await.is_empty());
+    let error = other.get(&own.file, &[]).await.unwrap_err();
+    assert!(error.contains("shares this file"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_shared_once_whatever_its_path_looks_like() {
+    let sharer = Peer::start(ask()).await;
+    let path = sharer.file("notes.txt", b"old");
+    let directory = path.parent().unwrap();
+    fs::create_dir(directory.join("other")).unwrap();
+    let detour = directory.join("other").join("..").join("notes.txt");
+    let transfers = sharer.transfers();
+
+    transfers.share(path.clone()).await.unwrap();
+    fs::write(&path, b"new contents").unwrap();
+    let new = transfers.share(detour.clone()).await.unwrap();
+    assert_eq!(transfers.shared().await.unwrap(), slice::from_ref(&new));
+
+    // Even if it is gone
+    fs::remove_file(&path).unwrap();
+    let removed = transfers.unshare(&detour.display().to_string()).await;
+    assert_eq!(removed.unwrap().file, new.file);
+    assert!(transfers.shared().await.unwrap().is_empty());
+
+    // What is listed by a path counts, not where that leads by now
+    #[cfg(unix)]
+    {
+        let other = sharer.file("other.txt", b"other");
+        fs::write(&path, b"notes").unwrap();
+        let notes = transfers.share(path).await.unwrap();
+        let other = transfers.share(other).await.unwrap();
+        fs::remove_file(&notes.path).unwrap();
+        std::os::unix::fs::symlink(&other.path, &notes.path).unwrap();
+        let removed = transfers.unshare(&detour.display().to_string()).await;
+        assert_eq!(removed.unwrap().file, notes.file);
+        assert_eq!(transfers.shared().await.unwrap(), slice::from_ref(&other));
+        // Unless there is nothing else that this can mean
+        let removed = transfers.unshare(&notes.path).await.unwrap();
+        assert_eq!(removed.file, other.file);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_can_be_passed_on_and_come_from_many_peers() {
+    let publisher = Peer::start(ask()).await;
+    let contents = contents(64 * CHUNK_SIZE);
+    let file = publisher.file("a.bin", &contents);
+    let file = publisher.transfers().share(file).await.unwrap().file;
+    let mut sharers = Vec::new();
+    for _ in 0..2 {
+        let peer = Peer::start(ask()).await;
+        let from = vec![publisher.addr.clone()];
+        let id = ContentId::from_hex(&file).unwrap();
+        let id = peer.transfers().get_shared(id, from, true).await.unwrap();
+        assert_eq!(peer.end_of(id).await.state, TransferState::Done);
+        // It is known who it comes from
+        let shared = peer.transfers().shared().await.unwrap();
+        assert_eq!(shared[0].publisher, publisher.id());
+        // They have it already
+        assert!(peer.get(&file, &[&publisher]).await.is_err());
+        sharers.push(peer);
+    }
+
+    let receiver = Peer::start(ask()).await;
+    let from = [&publisher, &sharers[0], &sharers[1]];
+    let found = receiver.search("a.bin", &from).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].peers, 3);
+    let id = receiver.get(&file, &[]).await.unwrap();
+    // Once is enough
+    let again = receiver.get(&file, &[]).await;
+    assert!(again.is_err());
+    let is_active = |transfer: &Transfer| {
+        let is_partial = transfer.done > 0 && transfer.done < transfer.size;
+        is_partial && transfer.state == TransferState::Active && transfer.sources == Some(3)
+    };
+    receiver.wait_for(id, is_active).await;
+
+    // The others go on if one goes away
+    let publisher_id = publisher.id();
+    drop(publisher);
+    let calm = |transfer: &Transfer| {
+        assert_ne!(transfer.state, TransferState::Interrupted);
+        transfer.state.has_ended()
+    };
+    let end = receiver.wait_for(id, calm).await;
+    assert_eq!(end.state, TransferState::Done);
+    assert_eq!(end.peer, publisher_id);
+    assert!(fs::read(end.path.unwrap()).unwrap() == contents);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn getting_a_file_goes_on_when_a_peer_comes_back() {
+    let (mut sharer, receiver) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let contents = contents(200 * CHUNK_SIZE);
+    let path = sharer.file("a.bin", &contents);
+    let own = sharer.transfers().share(path.clone()).await.unwrap();
+    let id = receiver.get(&own.file, &[&sharer]).await.unwrap();
+    receiver.wait_for(id, |transfer| transfer.done > 0).await;
+    sharer = sharer.restart(ask()).await;
+    // Still shares it
+    let shared = sharer.transfers().shared().await.unwrap();
+    assert_eq!(shared, slice::from_ref(&own));
+    let end = receiver.end_of(id).await;
+    assert_eq!(end.state, TransferState::Done);
+    assert!(fs::read(end.path.unwrap()).unwrap() == contents);
+
+    // But not if it is not the same file any more
+    fs::write(&path, b"changed").unwrap();
+    assert!(receiver.search("", &[&sharer]).await.is_empty());
+    assert!(!sharer.transfers().shared().await.unwrap()[0].available);
+    let new = sharer.transfers().share(path).await.unwrap();
+    let found = receiver.search("", &[&sharer]).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file, new.file);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_chunks_do_not_get_in_the_way() {
+    let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let contents = contents(20 * CHUNK_SIZE);
+    let path = sharer.file("a.bin", &contents);
+    let own = sharer.transfers().share(path).await.unwrap();
+
+    let mut attacker = Attacker::start().await;
+    let (hashes, file) = identify(&contents);
+    let key = Keypair::generate_ed25519();
+    let details = |name: &str| SharedFile::new(&key, file, name.into(), own.size).unwrap();
+    let mut forged = details("b.bin");
+    forged.name = "c.bin".into();
+    attacker.shared = vec![details("a.bin"), forged, details("not asked for")];
+    let addr = address(&attacker.network).await;
+
+    let chunk = || DataReply::Data(vec![0; CHUNK_SIZE]);
+    let get = async {
+        let query = Query::Name(".bin".into());
+        let from = [sharer.addr.clone(), addr];
+        let found = receiver.transfers().search(query, &from).await.unwrap();
+        // The same contents, but published by two peers
+        assert_eq!(found.len(), 2, "{found:?}");
+        for found in found {
+            assert_eq!((&found.name[..], found.peers), ("a.bin", 2));
+        }
+        let id = receiver.get(&own.file, &[]).await.unwrap();
+        let end = receiver.end_of(id).await;
+        assert_eq!((end.state, end.sources), (TransferState::Done, Some(1)));
+        assert!(fs::read(end.path.unwrap()).unwrap() == contents);
+    };
+    tokio::select! {
+        () = attacker.answer_with(&hashes, chunk) => unreachable!(),
+        () = get => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_details_do_not_get_in_the_way() {
+    let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let path = sharer.file("a.txt", b"hello");
+    let own = sharer.transfers().share(path).await.unwrap();
+
+    let mut attacker = Attacker::start().await;
+    let (hashes, file) = identify(b"hello");
+    let key = Keypair::generate_ed25519();
+    // Saying it more often than others does not make it true
+    let names = ["b.txt", "c.txt", "d.txt"].map(String::from);
+    let details = names.map(|name| SharedFile::new(&key, file, name, 6).unwrap());
+    attacker.shared = details.into();
+    let from = vec![sharer.addr.clone(), address(&attacker.network).await];
+
+    let chunk = || DataReply::Data(b"hello".to_vec());
+    let get = async {
+        let id = receiver.transfers().get_shared(file, from, true).await;
+        let end = receiver.end_of(id.unwrap()).await;
+        assert_eq!(end.state, TransferState::Done);
+        assert_eq!((end.name, end.size, end.peer), (own.name, 5, sharer.id()));
+        let shared = receiver.transfers().shared().await.unwrap();
+        assert_eq!(shared[0].publisher, sharer.id());
+    };
+    tokio::select! {
+        () = attacker.answer_with(&hashes, chunk) => unreachable!(),
+        () = get => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_peer_is_not_asked_again_while_the_good_one_is_away() {
+    let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let contents = contents(200 * CHUNK_SIZE);
+    let path = sharer.file("a.bin", &contents);
+    let own = sharer.transfers().share(path).await.unwrap();
+
+    let mut attacker = Attacker::start().await;
+    let (hashes, file) = identify(&contents);
+    let key = Keypair::generate_ed25519();
+    attacker.shared = vec![SharedFile::new(&key, file, "a.bin".into(), own.size).unwrap()];
+    let from = vec![sharer.addr.clone(), address(&attacker.network).await];
+
+    let requested = Cell::new(0);
+    let chunk = || {
+        requested.set(requested.get() + 1);
+        DataReply::Data(vec![0; CHUNK_SIZE])
+    };
+    let get = async {
+        let id = receiver.transfers().get_shared(file, from, false).await;
+        let id = id.unwrap();
+        // The attacker is known to be bad by now
+        let is_known = |transfer: &Transfer| transfer.done > 0 && transfer.sources == Some(1);
+        receiver.wait_for(id, is_known).await;
+        let before = requested.get();
+        let _sharer = sharer.restart(ask()).await;
+        let end = receiver.end_of(id).await;
+        assert_eq!(end.state, TransferState::Done);
+        assert!(fs::read(end.path.unwrap()).unwrap() == contents);
+        // Some requests can have been on their way
+        assert!(requested.get() <= before.max(4));
+    };
+    tokio::select! {
+        () = attacker.answer_with(&hashes, chunk) => unreachable!(),
+        () = get => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_changed_is_not_shared_any_more() {
+    let (sharer, other) = (Peer::start(ask()).await, Attacker::start().await);
+    let path = sharer.file("a.txt", b"hello");
+    sharer.transfers().share(path.clone()).await.unwrap();
+    let (_, file) = identify(b"hello");
+    let peer = other.network.connect_to_peer(sharer.addr.clone()).await;
+    let peer = peer.unwrap();
+    let requests = [
+        DataRequest::Hashes { file, page: 0 },
+        DataRequest::Chunk {
+            file,
+            index: 0,
+            received: 0,
+        },
+    ];
+    for request in &requests {
+        let reply = other.network.request_data(peer, request.clone()).await;
+        assert!(matches!(reply, Ok(DataReply::Data(_))), "{reply:?}");
+    }
+    // Even if the beginning is the same
+    let mut contents = fs::OpenOptions::new().append(true).open(path).unwrap();
+    contents.write_all(b", world").unwrap();
+    for request in requests {
+        let reply = other.network.request_data(peer, request).await;
+        assert_eq!(reply.unwrap(), DataReply::NotOffered);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_is_an_error_if_a_received_file_cannot_be_shared() {
+    let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let path = sharer.file("a.txt", b"hello");
+    let own = sharer.transfers().share(path).await.unwrap();
+    fs::remove_dir(receiver.dir.path().join("shared")).unwrap();
+    let file = ContentId::from_hex(&own.file).unwrap();
+    let from = vec![sharer.addr.clone()];
+    let id = receiver.transfers().get_shared(file, from, true).await;
+    let end = receiver.end_of(id.unwrap()).await;
+    let TransferState::Failed(reason) = end.state else {
+        panic!("{end:?}");
+    };
+    assert!(reason.contains("cannot be shared"), "{reason}");
+    assert_eq!(fs::read(end.path.unwrap()).unwrap(), b"hello");
 }
 
 /// As when the sender is restarted, and the receiver already asks the new node

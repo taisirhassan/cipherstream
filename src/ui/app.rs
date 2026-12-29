@@ -1,8 +1,8 @@
 //! What the interactive mode shows, and what its keys do.
 
 use cipherstream::{
+    DomainResult,
     control::Snapshot,
-    core::traits::DomainResult,
     file_transfer::{Transfer, TransferState},
     infrastructure::network::PeerStatus,
 };
@@ -539,6 +539,7 @@ pub mod tests {
             id,
             direction: Direction::Receiving,
             peer: "peer-1".into(),
+            sources: None,
             name: format!("file-{id}.txt"),
             size: 1000,
             done: 0,
