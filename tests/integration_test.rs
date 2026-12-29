@@ -241,6 +241,65 @@ fn files_can_be_shared_and_got() {
     assert!(error.contains("None of the peers"), "{error}");
 }
 
+/// Wait until the only folder of the node that is running in `dir` is like this
+fn wait_for_folder(dir: &Path, state: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let folders = run(dir, &["folder", "list"]).unwrap();
+        if folders.contains(state) {
+            return folders;
+        }
+        assert!(Instant::now() < deadline, "not {state}: {folders}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn folders_can_be_shared_and_synced() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (first, second) = (first.path(), second.path());
+    let node = TestNode::start(first, &[]);
+    let id = node.wait_for("Local peer id: ");
+    node.wait_for("Node started on port");
+    let other = TestNode::start(second, &[]);
+    other.wait_for("Node started on port");
+    let address = address_of(first);
+
+    let folders = run(first, &["folder", "list"]).unwrap();
+    assert_eq!(folders.trim(), "No folders are shared or synced");
+    let error = run(first, &["folder", "share", "."]).unwrap_err();
+    assert!(error.contains("which is secret"), "{error}");
+    let sub = first.join("my notes").join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    // Files that were changed just now wait until the next time
+    let file = fs::File::create(sub.join("a.txt")).unwrap();
+    let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+    file.set_modified(earlier).unwrap();
+    let shared = run(first, &["folder", "share", "my notes"]).unwrap();
+    let sync = format!("cipherstream folder sync {id} \"my notes\" FOLDER");
+    assert!(shared.contains(&sync), "{shared}");
+    let folders = wait_for_folder(first, " shared\n");
+    assert!(folders.contains("0 B       1  my notes"), "{folders}");
+
+    let sync = ["folder", "sync", &address, "my notes", "copy"];
+    let error = run(second, &["folder", "sync", &address, "other", "copy"]).unwrap_err();
+    assert!(error.contains("does not share a folder"), "{error}");
+    assert!(!second.join("copy").exists());
+    run(second, &sync).unwrap();
+    let folders = wait_for_folder(second, "up to date");
+    assert!(folders.contains(&format!("shared by {id}")), "{folders}");
+    assert!(second.join("copy/sub/a.txt").exists());
+    let error = run(second, &sync).unwrap_err();
+    assert!(error.contains("synced already"), "{error}");
+
+    let removed = run(second, &["folder", "remove", "copy"]).unwrap();
+    assert!(removed.starts_with("Stopped syncing "), "{removed}");
+    let removed = run(first, &["folder", "remove", "my notes"]).unwrap();
+    assert!(removed.starts_with("Stopped sharing "), "{removed}");
+    assert!(run(first, &["folder", "remove", "my notes"]).is_err());
+    assert!(second.join("copy/sub/a.txt").exists() && sub.join("a.txt").exists());
+}
+
 #[test]
 #[ignore = "starts real nodes, which need multicast to find each other"]
 fn test_peer_discovery_and_transfer() {

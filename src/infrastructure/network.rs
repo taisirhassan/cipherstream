@@ -5,7 +5,7 @@ use crate::core::{
 use crate::file_transfer::{
     DataReply, DataRequest, MessageCodec, Offer, OfferReply,
     fetch::CHUNKS_AT_ONCE,
-    service::{MAX_DOWNLOADS, MAX_OFFERS},
+    service::{MAX_DOWNLOADS, MAX_OFFERS, syncing::MAX_COPIED},
     types::{DATA_PROTOCOL, OFFER_PROTOCOL},
 };
 use crate::infrastructure::{config::AppConfig, data_dir::DataDir};
@@ -85,8 +85,9 @@ const OFFER_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Requests for data in progress per connection, each of which can hold a file
 /// chunk in memory. This has to suffice for the downloads in both directions,
 /// and for cancelling as many offers as there can be. All downloads can be from
-/// the same peer if our user has asked for some of the files.
-const MAX_DATA_STREAMS: usize = 2 * (MAX_DOWNLOADS * CHUNKS_AT_ONCE + MAX_OFFERS);
+/// the same peer if our user has asked for some of the files. So can those for the
+/// copies of folders.
+const MAX_DATA_STREAMS: usize = 2 * ((MAX_DOWNLOADS + MAX_COPIED) * CHUNKS_AT_ONCE + MAX_OFFERS);
 
 /// Requests for data that are answered at a time. That takes until the peer has
 /// read the answer, and anybody may request what is shared, so this is what

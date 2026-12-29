@@ -135,6 +135,9 @@ enum Commands {
         #[arg(long)]
         share: bool,
     },
+    /// Share folders, and keep copies of those that others share
+    #[command(subcommand)]
+    Folder(FolderCommands),
     /// List the files that are being sent and received, and recent ones
     Transfers,
     /// Accept a file that another peer wants to send
@@ -172,6 +175,41 @@ enum Commands {
         /// Port to bind temporarily (0 picks a free one)
         #[arg(short, long, default_value_t = 0)]
         port: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum FolderCommands {
+    /// Share a folder with everybody: any peer that connects to the running node and
+    /// knows its name can get what is in it, without asking. Hidden files and links
+    /// are left out.
+    Share {
+        #[arg(value_name = "FOLDER")]
+        path: PathBuf,
+
+        /// What others use to get it [default: name of the folder]
+        #[arg(short, long)]
+        name: Option<String>,
+    },
+    /// Keep a copy of a folder that a peer shares, which gets all new and changed
+    /// files. Nothing is deleted from it, and files that you change stay as they are.
+    Sync {
+        /// Peer ID or address, for example /ip4/192.0.2.1/tcp/8000
+        peer: String,
+
+        /// Name that the peer shares the folder by
+        name: String,
+
+        /// Where to keep the copy
+        #[arg(value_name = "FOLDER")]
+        path: PathBuf,
+    },
+    /// List the folders that the running node shares or syncs
+    List,
+    /// Stop sharing or syncing a folder. The files in it stay.
+    Remove {
+        #[arg(value_name = "FOLDER")]
+        path: PathBuf,
     },
 }
 
@@ -281,6 +319,41 @@ async fn get_file(
     let end = control::get_file(data_dir, file, from, share, interrupted, report).await;
     drop(progress);
     console::report_end(&end?)
+}
+
+async fn folder(data_dir: &Path, command: FolderCommands) -> DomainResult<()> {
+    let hint = "To see its state, use: cipherstream folder list";
+    match command {
+        FolderCommands::Share { path, name } => {
+            let path = std::path::absolute(path)?;
+            let folder = control::share_folder(data_dir, path, name).await?;
+            let status = control::status(data_dir).await?;
+            println!("Sharing {} as {}", folder.path, folder.name);
+            println!(
+                "To get a copy, use: cipherstream folder sync {} {:?} FOLDER",
+                status.peer_id, folder.name
+            );
+            println!("{hint}");
+        }
+        FolderCommands::Sync { peer, name, path } => {
+            let path = std::path::absolute(path)?;
+            let folder = control::sync_folder(data_dir, peer, name, path).await?;
+            println!("Syncing {} to {}", folder.name, folder.path);
+            println!("{hint}");
+        }
+        FolderCommands::List => console::print_folders(&control::folders(data_dir).await?),
+        FolderCommands::Remove { path } => {
+            let path = std::path::absolute(path)?;
+            for folder in control::remove_folder(data_dir, path).await? {
+                let action = match folder.peer {
+                    Some(_) => "syncing",
+                    None => "sharing",
+                };
+                println!("Stopped {action} {}", folder.path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns when the system asks this program to end, such as `kill` does
@@ -408,6 +481,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             console::print_found(&files);
         }
         Commands::Get { file, from, share } => get_file(&data_dir, file, from, share).await?,
+        Commands::Folder(command) => folder(&data_dir, command).await?,
         Commands::Transfers => {
             let transfers = control::transfers(&data_dir).await?;
             console::print_transfers(&transfers);

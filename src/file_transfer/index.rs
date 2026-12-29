@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::warn;
 
-const DIR_NAME: &str = "shared";
+pub const DIR_NAME: &str = "shared";
 
 /// What somebody says about a file, signed by them. Others can pass it on along
 /// with the file, and it is still certain who has published it.
@@ -287,7 +287,7 @@ mod tests {
         let new = indexed(&key, path);
         let id = new.details.file;
         index.add(new, || true).unwrap();
-        assert!(old.source.0.is_current());
+        assert!(!old.source.0.is_current());
         assert!(index.add(old, || true).is_err());
         assert_eq!(index.list().len(), 1);
         assert!(index.get(id).is_some());

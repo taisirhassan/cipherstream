@@ -86,6 +86,7 @@ fn messages_are_read_as_they_were_written() {
             received: u64::MAX,
         },
         DataRequest::Withdraw(u128::MAX),
+        DataRequest::Folder("ünï cödé".into()),
     ] {
         let mut out = Cursor::new(Vec::new());
         block_on(codec.write_request(&DATA, &mut out, request.clone())).unwrap();
@@ -101,6 +102,10 @@ fn messages_are_read_as_they_were_written() {
         DataReply::NotOffered,
         DataReply::Refused("no".into()),
         DataReply::Withdrawn,
+        DataReply::Folder {
+            listing: some_file(),
+            size: u64::MAX,
+        },
     ] {
         let bytes = write_data(reply.clone()).unwrap();
         assert_eq!(read_data(&bytes).unwrap(), reply);

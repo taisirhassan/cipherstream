@@ -4,9 +4,10 @@ Cipherstreams is a secure P2P file sharing application built with Rust and **lib
 
 ## Project Status
 
-**Work in progress.** You can [send a file to one peer](#send-and-receive-files)
-or [share files with anyone who connects](#share-and-find-files). Downloads
-can use several peers at once and resume after an interruption.
+**Work in progress.** You can [send a file to one peer](#send-and-receive-files),
+[share files with anyone who connects](#share-and-find-files) or
+[keep a copy of a shared folder](#share-and-sync-folders). Downloads can
+use several peers at once and resume after an interruption.
 
 Working today:
 
@@ -47,7 +48,9 @@ Built on **libp2p** - the same networking stack powering **Ethereum**, **IPFS**,
 - The receiver verifies each chunk before saving it. On resume, it checks
   the partial file and requests only missing or damaged chunks.
 - The receiver rejects names that point outside the download directory.
-  If `a.txt` exists, the new file becomes `a (1).txt`, and so on.
+  For individual downloads, if `a.txt` exists, the new file becomes
+  `a (1).txt`, and so on.
+- Folder sync copies new and changed files and keeps your local edits.
 
 ### Clean Architecture
 - Domain-Driven Design: Clear separation between business logic and infrastructure
@@ -216,6 +219,74 @@ file with anyone who connects, run `cargo run -- get <ID> --share`.
 The publisher signs the file ID, name and size. Your node passes on
 that signed record, so other peers still see the original publisher's
 peer ID.
+
+### Share and Sync Folders
+
+**Any peer that connects to your node and knows the folder's shared
+name can download its contents without asking you.** This includes
+files you add later.
+
+On the first node, share an existing folder.
+
+```bash
+cargo run -- folder share notes --name team
+```
+
+Without `--name`, the node uses the folder's own name. The command
+prints a `folder sync` command with the peer ID and shared name.
+
+On the other node, give the peer ID or a reachable address, the shared
+name and the local folder for the copy. Replace the example address
+with one from the first node's `status` output.
+
+```bash
+cargo run -- folder sync /ip4/192.0.2.1/tcp/8000 team notes-copy
+cargo run -- folder list
+```
+
+`folder sync` creates `notes-copy` if needed. Run `folder list` on
+either node to see which folders it shares or syncs and check progress.
+The copy usually picks up new and changed files within about half a
+minute. If a file changed less than two seconds before a scan, the
+sharing node waits until the next scan to include it.
+
+- Sync replaces a file only if it still matches a version from the
+  shared folder. If you edited it or already had a different file
+  there, your file stays. `folder list` shows how many files were kept.
+  Move yours out of the way to get the shared version.
+- Sync never deletes files from the copy. If the other peer deletes a
+  file, you keep it. If you delete a file the peer still shares, your
+  node downloads it again.
+- To sync both ways, have each node share its local folder and sync
+  the other node's folder into that same directory. If both sides edit
+  the same file before they sync, each keeps its own version. A file
+  deleted on one side comes back from the other.
+
+Sharing and syncing resume after a restart with the same data directory.
+Even if the node stops mid-sync, files already copied still get updates.
+If the peer goes offline, the node keeps trying, waiting up to a minute
+between attempts. If the copy's folder goes missing, for example when
+you disconnect a drive, the node waits for it to return before writing
+there again.
+
+If all files disappear from a shared folder, `folder list` on the
+sharing node reports an error. The node publishes no new list until
+files return, then reuses the hashes of unchanged files. If a symbolic
+link replaces the folder itself, sharing and syncing pause with an
+error until you restore the folder.
+
+To stop sharing or syncing, give `folder remove` the local path, for
+example `cargo run -- folder remove notes-copy`. This stops both
+sharing and syncing for that path on this node and leaves all files
+in place.
+
+Each folder can have up to 100,000 files. The node skips symbolic links
+and files or directories whose names start with a dot. It does not
+copy permissions, dates or empty directories. You cannot share or sync
+the node's data directory or a folder that contains it. Its `shared`,
+`folders` and `logs` directories and their subfolders are also excluded.
+You can share `downloads`. To sync into it, start the node with
+`--download-dir` pointing elsewhere.
 
 ### Interactive Mode
 
@@ -404,6 +475,7 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - **Kademlia DHT**: Global peer routing with IPFS bootstrap integration  
 - **Gossipsub Messaging**: Topic-based publish-subscribe communication
 - **Request-Response**: Direct peer-to-peer file transfer protocol
+- Reuse open connections for repeated transfers to the same peer
 - **Identify Protocol**: Peer identification and capability advertising
 - **Secure Transport**: TCP + Noise encryption + Yamux multiplexing
 
@@ -411,6 +483,7 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - Send files by peer ID or address and accept or refuse incoming offers
 - Index shared files and save their signed metadata and chunk hashes in `<data-dir>/shared`
 - Search by name and download the same file from several peers at once
+- Share folders and sync new and changed files between nodes
 - Track progress and cancel transfers
 - Resume interrupted transfers using verified chunks
 
@@ -425,16 +498,6 @@ Set `CIPHERSTREAM_LOG_ROLL=hourly|daily` to control file rotation (default: dail
 - **Async/Await**: Tokio-based high-performance I/O
 - **Configuration Management**: Environment-based configuration
 - **Comprehensive Error Handling**: Type-safe error propagation
-
-### Next Development Phase
-
-#### File Transfers
-- Send and receive directories
-
-### Future Enhancements
-
-- Pool connections for repeated transfers
-- Keep folders in sync between nodes
 
 ##  Dependencies & Technology Stack
 

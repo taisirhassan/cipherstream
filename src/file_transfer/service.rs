@@ -9,13 +9,17 @@
 //! task, so nothing else touches the file.
 //!
 //! The same goes for files that our user has asked for. Those come from all peers
-//! that share them, see [`sharing`].
+//! that share them, see [`sharing`]. Whole folders are not among the transfers, see
+//! [`syncing`].
 
 pub mod sharing;
+pub mod syncing;
 
 use self::sharing::Wanted;
+use self::syncing::Folders;
 use super::fetch::{Chunks, FetchError, Sources};
 use super::files::{ChunkHashes, Downloads, PartialFile, SourceFile, check_name, printable};
+use super::folders::FolderStore;
 use super::history::History;
 use super::index::Index;
 use super::types::{ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferId, OfferReply};
@@ -157,6 +161,7 @@ struct Shared {
     data_dir: Arc<DataDir>,
     downloads: Arc<Downloads>,
     index: Arc<Index>,
+    folders: Folders,
     policy: AcceptPolicy,
     entries: Mutex<Entries>,
     changed: watch::Sender<()>,
@@ -401,6 +406,10 @@ impl Transfers {
         let index = blocking(move || Index::open(dir))
             .await
             .map_err(|e| format!("Failed to read which files are shared: {e}"))?;
+        let dir = data_dir.clone();
+        let (store, folders) = blocking(move || FolderStore::open(dir))
+            .await
+            .map_err(|e| format!("Failed to read which folders there are: {e}"))?;
         // Last, as this cannot be done again if something else fails
         let requests = network
             .take_requests()
@@ -410,10 +419,12 @@ impl Transfers {
             data_dir,
             downloads,
             index: Arc::new(index),
+            folders: Folders::new(store),
             policy,
             entries: Mutex::new(Entries::new(history)),
             changed: watch::Sender::new(()),
         });
+        shared.restore_folders(folders);
         let requests = tokio::spawn(shared.clone().handle_requests(requests));
         Ok(Self {
             shared,
@@ -550,6 +561,7 @@ impl Transfers {
 impl Drop for Transfers {
     fn drop(&mut self) {
         self.requests.abort();
+        self.shared.folders.close();
         let mut entries = self.shared.entries();
         entries.closed = true;
         for entry in entries.by_id.values() {
@@ -960,6 +972,7 @@ impl Shared {
                 let search = blocking(move || Ok(index.search(&query)));
                 DataReply::Files(search.await.unwrap_or_default())
             }
+            DataRequest::Folder(name) => self.folders.answer(&name),
             DataRequest::Hashes { file, page } => match self.source(peer, file, None).await {
                 None => DataReply::NotOffered,
                 Some(source) => source
@@ -996,10 +1009,14 @@ impl Shared {
         if let Some(offered) = self.offered_source(peer, file, received) {
             return Some(offered);
         }
-        let source = self.index.get(file)?.source.clone();
+        let mut sources = self.folders.sources(file);
+        sources.extend(self.index.get(file).map(|file| file.source.clone()));
+        if sources.is_empty() {
+            return None;
+        }
         // A file is not shared any more once it is changed, even where it is not
-        let find = blocking(move || Ok(source.0.is_current().then_some(source)));
-        find.await.ok()?
+        let find = move || Ok(sources.into_iter().find(|source| source.0.is_current()));
+        blocking(find).await.ok()?
     }
 
     /// Find a file that we have offered to a peer, and note how much of it it has
@@ -1419,7 +1436,7 @@ async fn open_downloads(dir: PathBuf) -> DomainResult<Arc<Downloads>> {
                 return Err(format!("Failed to use {}: {e}", dir.display()).into());
             }
             Err(_) if attempts == 0 => {
-                let error = "Another node stores its files in";
+                let error = "This node or another one stores its files already in";
                 return Err(format!("{error} {}", dir.display()).into());
             }
             Err(_) => attempts -= 1,

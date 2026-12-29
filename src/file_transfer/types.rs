@@ -5,7 +5,8 @@
 //! meantime the receiver requests the data, in chunks that it can verify.
 //!
 //! A file that is shared can be requested in the same way without an offer, by
-//! anybody. [`DataRequest::Search`] tells which ones there are.
+//! anybody. [`DataRequest::Search`] tells which ones there are, and
+//! [`DataRequest::Folder`] what is in a folder.
 
 use super::codec::Message;
 use super::index::SharedFile;
@@ -80,6 +81,8 @@ pub enum DataRequest {
     Withdraw(OfferId),
     /// Which files the peer shares
     Search(Query),
+    /// The latest list of the files in a shared folder with this name
+    Folder(String),
 }
 
 /// Which shared files to look for
@@ -96,8 +99,9 @@ pub const MAX_RESULTS: usize = 256;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DataReply {
     Data(#[serde(with = "serde_bytes")] Vec<u8>),
-    /// The file is not shared or offered to this peer, at least not now: the sender
-    /// may have been restarted. If it was cancelled, the offer is withdrawn as well.
+    /// The file or folder is not shared or offered to this peer, at least not now: the
+    /// sender may have been restarted. If it was cancelled, the offer is withdrawn as
+    /// well.
     NotOffered,
     /// There is no such data, or it cannot be read
     Refused(String),
@@ -105,6 +109,12 @@ pub enum DataReply {
     Withdrawn,
     /// The files that were searched for, but not more than [`MAX_RESULTS`]
     Files(Vec<SharedFile>),
+    /// The list of a folder, which can be requested like any other file. It is
+    /// another one after each change.
+    Folder {
+        listing: ContentId,
+        size: u64,
+    },
 }
 
 impl Message for Offer {
