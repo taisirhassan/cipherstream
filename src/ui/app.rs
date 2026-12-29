@@ -397,9 +397,10 @@ impl App {
 
     /// Move the selection in the list that has the focus
     fn select(&mut self, to: impl Fn(usize) -> usize) {
-        // Without a selection, any direction leads to the first one
         let next = |selected: Option<usize>, count: usize| {
-            selected.map_or(0, &to).min(count.saturating_sub(1))
+            // Without a selection, this starts right before the first one
+            let next = selected.map_or_else(|| to(0).saturating_sub(1), &to);
+            next.min(count.saturating_sub(1))
         };
         match self.focus {
             Focus::Peers => {
@@ -600,10 +601,18 @@ pub mod tests {
         assert_eq!(answer, Some(Action::Answer { id: 1, accept }));
 
         // The selected one is gone
-        app.update(snapshot(vec![], vec![asking(2), asking(3)]), Instant::now());
-        assert_eq!(press(&mut app, KeyCode::Char('a')), None);
-        press(&mut app, KeyCode::Down);
-        assert_eq!(app.selected_transfer().unwrap().id, 3);
+        for (key, id) in [
+            (KeyCode::Up, 3),
+            (KeyCode::Down, 3),
+            (KeyCode::Home, 3),
+            (KeyCode::End, 2),
+        ] {
+            app.selected_transfer = Some(1);
+            app.update(snapshot(vec![], vec![asking(2), asking(3)]), Instant::now());
+            assert_eq!(press(&mut app, KeyCode::Char('a')), None);
+            press(&mut app, key);
+            assert_eq!(app.selected_transfer().unwrap().id, id);
+        }
     }
 
     #[test]
