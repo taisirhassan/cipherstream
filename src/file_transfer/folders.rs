@@ -6,20 +6,19 @@
 //! A copy never loses anything that our user has made: a file is only replaced if it
 //! is still what we have put there, and none are ever deleted.
 
-use super::files::{ChunkHashes, SourceFile, check_name, create_private_dir};
-use super::types::{ContentId, MAX_FILE_SIZE};
-use crate::infrastructure::data_dir::DataDir;
-use ring::digest::{SHA256, digest};
+mod store;
+
+pub use self::store::{Contents, DIR_NAME, FolderStore, Stored};
+use super::files::{ChunkHashes, SourceFile};
+use crate::protocol::{ContentId, MAX_FILE_SIZE, check_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, warn};
-
-pub const DIR_NAME: &str = "folders";
+use tracing::debug;
 
 /// Limits for the list of a folder, which has to fit in memory
 const MAX_FILES: usize = 100_000;
@@ -337,137 +336,13 @@ pub fn create_parents(dir: &Path, listed: &Listed) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// A folder as it is remembered when the node is restarted
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Stored {
-    pub name: String,
-    /// Canonical
-    pub dir: PathBuf,
-    pub contents: Contents,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub enum Contents {
-    /// We share it
-    Shared(Arc<Files>),
-    /// It is a copy of what this peer shares
-    Copy {
-        addr: String,
-        files: Arc<Copies>,
-        /// What we are getting. If the node is killed, some of it can be in the copy
-        /// already, but not in `files`.
-        coming: Arc<Coming>,
-    },
-}
-
-impl Stored {
-    pub fn is_copy(&self) -> bool {
-        matches!(self.contents, Contents::Copy { .. })
-    }
-
-    /// The names of our own files about this folder
-    fn file_name(&self) -> String {
-        let kind = if self.is_copy() { "copy" } else { "shared" };
-        format!("{DIR_NAME}/{kind}-{}", self.dir_id())
-    }
-
-    fn listing_name(&self) -> String {
-        format!("{DIR_NAME}/listing-{}", self.dir_id())
-    }
-
-    fn dir_id(&self) -> String {
-        hex::encode(digest(&SHA256, self.dir.as_os_str().as_encoded_bytes()))
-    }
-}
-
-/// Keeps the folders in the data directory. Only those that are still wanted, which
-/// is as long as somebody has the other end of `wanted`, so that one that was
-/// removed does not come back.
-pub struct FolderStore {
-    dir: Arc<DataDir>,
-    changing: Mutex<()>,
-}
-
-impl FolderStore {
-    pub fn open(dir: Arc<DataDir>) -> io::Result<(Self, Vec<Stored>)> {
-        let path = dir.path().join(DIR_NAME);
-        create_private_dir(&path)?;
-        let mut folders = Vec::new();
-        for entry in fs::read_dir(&path)? {
-            let entry = entry?;
-            let name = format!("{DIR_NAME}/{}", entry.file_name().to_string_lossy());
-            if name.starts_with(&format!("{DIR_NAME}/listing-")) {
-                continue;
-            }
-            match read_stored(&entry.path()) {
-                Ok(stored) if Stored::file_name(&stored) == name => folders.push(stored),
-                Ok(_) => warn!("Ignoring {name}, as it has the wrong name"),
-                // The others are not affected
-                Err(e) => warn!("Ignoring the folder in {name}: {e}"),
-            }
-        }
-        folders.sort_by(|a, b| a.dir.cmp(&b.dir));
-        let changing = Mutex::new(());
-        Ok((Self { dir, changing }, folders))
-    }
-
-    pub fn save(&self, stored: &Stored, wanted: &Weak<()>) -> io::Result<()> {
-        let contents = postcard::to_allocvec(stored).map_err(io::Error::other)?;
-        self.write(&stored.file_name(), &contents, wanted)
-    }
-
-    /// Store the list of a folder, so that it can be read like any other file
-    pub fn save_listing(
-        &self,
-        stored: &Stored,
-        listing: &[u8],
-        wanted: &Weak<()>,
-    ) -> io::Result<Source> {
-        let name = stored.listing_name();
-        self.write(&name, listing, wanted)?;
-        let source = SourceFile::new(self.dir.path().join(name))?;
-        let hashes = source.hash(|_| Ok(()))?;
-        Ok((source, hashes))
-    }
-
-    fn write(&self, name: &str, contents: &[u8], wanted: &Weak<()>) -> io::Result<()> {
-        let _changing = self.changing.lock().unwrap();
-        if wanted.strong_count() == 0 {
-            return Err(cancelled());
-        }
-        self.dir.write_private(name, contents)
-    }
-
-    /// Forget a folder that is not wanted any more. This does not change what is in
-    /// it.
-    pub fn remove(&self, stored: &Stored) -> io::Result<()> {
-        let _changing = self.changing.lock().unwrap();
-        let remove = |name| match fs::remove_file(self.dir.path().join(name)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-        remove(stored.file_name())?;
-        if stored.is_copy() {
-            return Ok(());
-        }
-        // Nobody gets this any more, so it only takes up some space
-        let _ = remove(stored.listing_name());
-        Ok(())
-    }
-}
-
-fn read_stored(path: &Path) -> io::Result<Stored> {
-    postcard::from_bytes(&fs::read(path)?).map_err(io::Error::other)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::types::CHUNK_SIZE;
     use super::*;
     use std::time::SystemTime;
 
     /// Create a file that was written some time ago
-    fn put(dir: &Path, path: &str, contents: &[u8]) {
+    pub(super) fn put(dir: &Path, path: &str, contents: &[u8]) {
         let path = dir.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
@@ -475,7 +350,7 @@ mod tests {
         file.set_modified(SystemTime::now() - 2 * SETTLE).unwrap();
     }
 
-    fn scan_all(dir: &Path, known: &Files) -> Scan {
+    pub(super) fn scan_all(dir: &Path, known: &Files) -> Scan {
         scan(dir, known, || true).unwrap()
     }
 
@@ -729,60 +604,5 @@ mod tests {
         }
         let path = create_parents(dir, &listed("x/y/z", b"a")).unwrap();
         assert!(path.parent().unwrap().is_dir() && !path.exists());
-    }
-
-    #[test]
-    fn folders_are_remembered_until_they_are_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        put(folder.path(), "a.bin", &vec![1; CHUNK_SIZE + 1]);
-        put(folder.path(), "ancient", b"");
-        let ancient = folder.path().join("ancient");
-        let ancient = fs::File::options().write(true).open(ancient).unwrap();
-        let before_1970 = SystemTime::UNIX_EPOCH - Duration::from_secs(1000);
-        ancient.set_modified(before_1970).unwrap();
-        let files = scan_all(folder.path(), &Files::new()).files;
-        let open = || FolderStore::open(DataDir::open(dir.path()).unwrap().into()).unwrap();
-        let stored = |contents| Stored {
-            name: "folder".into(),
-            dir: folder.path().into(),
-            contents,
-        };
-        let shared = stored(Contents::Shared(Arc::new(files.clone())));
-        let copy = stored(Contents::Copy {
-            addr: "/ip4/127.0.0.1".into(),
-            files: Arc::default(),
-            coming: Arc::default(),
-        });
-        let wanted = Arc::new(());
-        let (store, folders) = open();
-        assert!(folders.is_empty());
-        for stored in [&shared, &copy] {
-            store.save(stored, &Arc::downgrade(&wanted)).unwrap();
-        }
-        let listing = write_listing(&files).unwrap();
-        let listing = store.save_listing(&shared, &listing, &Arc::downgrade(&wanted));
-        assert!(listing.unwrap().0.is_current());
-        fs::write(dir.path().join(DIR_NAME).join("copy-damaged"), "x").unwrap();
-        drop(store);
-
-        let (store, folders) = open();
-        assert_eq!(folders.len(), 2);
-        for stored in folders {
-            if let Contents::Shared(found) = stored.contents {
-                assert!(!scan_all(folder.path(), &found).changed);
-            }
-        }
-        // What is saved too late does not come back
-        let late = Arc::downgrade(&wanted);
-        drop(wanted);
-        for stored in [&shared, &copy] {
-            store.remove(stored).unwrap();
-            assert!(store.save(stored, &late).is_err());
-        }
-        drop(store);
-        assert!(open().1.is_empty());
-        let left = fs::read_dir(dir.path().join(DIR_NAME)).unwrap().count();
-        assert_eq!(left, 1);
     }
 }

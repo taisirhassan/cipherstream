@@ -1,15 +1,18 @@
 //! Transfers files between real nodes in this process.
 
 use cipherstream::{
-    AppConfig, InMemoryEventPublisher, LibP2pNetworkService,
+    AppConfig, LibP2pNetworkService,
     file_transfer::{
-        AcceptPolicy, ContentId, DataReply, DataRequest, Direction, Folder, FolderState, FoundFile,
-        Offer, OfferReply, Query, SharedFile, Transfer, TransferState, Transfers,
+        AcceptPolicy, Direction, Folder, FolderState, FoundFile, Transfer, TransferState,
+        Transfers,
         files::{ChunkHashes, SourceFile},
-        types::{CHUNK_SIZE, MAX_FILE_SIZE},
     },
     infrastructure::{data_dir::DataDir, network::IncomingRequest},
     node::Node,
+    protocol::{
+        CHUNK_SIZE, ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferReply, Query,
+        SharedFile,
+    },
 };
 use libp2p::{Multiaddr, identity::Keypair, multiaddr::Protocol};
 use std::cell::Cell;
@@ -72,9 +75,8 @@ impl Peer {
             tokio::time::sleep(Duration::from_millis(10)).await;
             data_dir = DataDir::open(dir.path());
         }
-        let publisher = Arc::new(InMemoryEventPublisher::new());
         let config = config(dir.path(), port);
-        let node = Node::start(config, publisher, data_dir.unwrap(), policy);
+        let node = Node::start(config, data_dir.unwrap(), policy);
         let node = node.await.unwrap();
         let addr = address(node.network()).await;
         Self { node, addr, dir }
@@ -540,8 +542,7 @@ struct Attacker {
 impl Attacker {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let publisher = Arc::new(InMemoryEventPublisher::new());
-        let network = LibP2pNetworkService::new(config(dir.path(), 0), publisher);
+        let network = LibP2pNetworkService::new(config(dir.path(), 0));
         let network = network.await.unwrap();
         network.start(0).await.unwrap();
         Self {

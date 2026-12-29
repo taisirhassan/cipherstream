@@ -101,6 +101,8 @@ or sends bad data.
 - `search` asks connected CipherStream peers and locally discovered peers.
   Filter by part of a name, ignoring case. Limits are 256 matches per
   peer and 10,000 overall.
+- Files shared only through a folder don't appear in `search`. Use
+  `folder sync` with the shared folder name to get them.
 - Repeat `--from PEER` on `search` or `get` to include more peers.
   Each must answer the initial search or the command fails.
 - By default, `get` doesn't add downloads to your shared files.
@@ -152,7 +154,8 @@ seconds wait another scan. Pauses here are shortened.
 <img src="docs/media/folder.gif" width="820" alt="Bob syncs Alice's shared folder. Her next edit appears in his copy.">
 
 - **Edits.** Sync replaces only unchanged copies. Local edits and different
-  existing files stay. Move yours aside for the shared version.
+  existing files stay. Move yours aside for the shared version. Avoid
+  editing a file while sync is replacing it.
 - **Deletions.** Sync never deletes local files. Deleting the original
   leaves the copy intact. Deleting only the copy triggers another download.
 - **Two-way sync.** Each peer shares its folder and syncs the other's into
@@ -241,8 +244,9 @@ flowchart LR
 
 Noise authenticates and encrypts TCP connections. Yamux multiplexes streams.
 Peers see your address. CipherStream doesn't encrypt files on disk.
-Publishers sign shared file IDs, names and sizes. A valid signature
-doesn't guarantee safe contents. Only `send` asks permission by default.
+Publishers sign the IDs, names and sizes of individually shared files.
+Folder listings have no publisher signature. A valid signature doesn't
+guarantee safe contents. Only `send` asks permission by default.
 
 CipherStream is under development and hasn't had an external audit.
 
@@ -261,11 +265,21 @@ CipherStream is under development and hasn't had an external audit.
 
 ## Development
 
-The [CLI](src/main.rs) and [UI](src/ui/) use [local JSON commands](src/control.rs)
-to control the [node](src/node.rs).
-[Transfers](src/file_transfer/) cover offers, chunks, indexing and sync.
-[Infrastructure](src/infrastructure/) provides libp2p, identity and events.
-[Core](src/core/) contains traits and crypto.
+Each layer uses only the ones above it in this list.
+
+- [Core](src/core/) provides cryptographic helpers and the common error type.
+- [Protocol](src/protocol/) defines the messages exchanged by nodes, how
+  they are encoded and the limits on their size and number.
+- [Infrastructure](src/infrastructure/) manages libp2p connections,
+  configuration and the node's data directory.
+- [File transfers](src/file_transfer/) handle offers, sharing, search,
+  downloads from several peers and folder sync.
+- [Node](src/node.rs) starts the network and transfers.
+  [Control](src/control.rs) lets local clients talk to the running node
+  through JSON commands.
+- The binary [parses commands](src/cli.rs), [runs them](src/main.rs)
+  and shows results in the [console](src/console.rs) or the
+  [interactive view](src/ui/).
 
 See [test coverage](tests/TEST_COVERAGE.md) and [benchmarks](benches/).
 
@@ -287,15 +301,14 @@ Start with a temporary identity and Kademlia disabled. Set
 publishing requires another connected subscriber.
 
 ```rust,no_run
-use cipherstream::{AppConfig, DomainResult, InMemoryEventPublisher, LibP2pNetworkService};
+use cipherstream::{AppConfig, DomainResult, LibP2pNetworkService};
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> DomainResult<()> {
     let mut config = AppConfig::default();
     config.network.bootstrap_peers.clear();
-    let events = Arc::new(InMemoryEventPublisher::new());
-    let network = LibP2pNetworkService::new(Arc::new(config), events).await?;
+    let network = LibP2pNetworkService::new(Arc::new(config)).await?;
     network.start(0).await?;
     network.subscribe_topic("updates").await?;
     tokio::signal::ctrl_c().await?;

@@ -1,8 +1,8 @@
 //! Gets the data of a file from all peers that have it, at the same time.
 
-use super::files::{ChunkHashes, printable};
-use super::types::{ContentId, DataReply, DataRequest};
+use super::files::ChunkHashes;
 use crate::infrastructure::network::{LibP2pNetworkService, RequestError};
+use crate::protocol::{CHUNKS_AT_ONCE, ContentId, DataReply, DataRequest, printable};
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use libp2p::PeerId;
@@ -10,10 +10,6 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-
-/// How many chunks of a file are requested from a peer at a time, so that the
-/// connection is busy while we wait for the next one
-pub(crate) const CHUNKS_AT_ONCE: usize = 4;
 
 /// How many chunks of a file can be on their way from all peers together, as each
 /// takes up memory. Slow ones do not count, so that they do not keep out others.
@@ -313,8 +309,8 @@ async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::super::files::SourceFile;
-    use super::super::types::CHUNK_SIZE;
     use super::*;
+    use crate::protocol::CHUNK_SIZE;
     use std::sync::Mutex;
 
     #[derive(Clone, Copy, PartialEq)]

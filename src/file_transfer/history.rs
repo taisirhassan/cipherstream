@@ -1,7 +1,7 @@
 //! What a node has to know about earlier transfers, even after a restart.
 
-use super::types::{ContentId, Offer, OfferId, OfferReply};
 use crate::infrastructure::data_dir::DataDir;
+use crate::protocol::{ContentId, Offer, OfferId, OfferReply};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;

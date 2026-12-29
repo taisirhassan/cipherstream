@@ -1,4 +1,4 @@
-use crate::core::traits::DomainResult;
+use crate::core::DomainResult;
 use libp2p::identity::Keypair;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};

@@ -3,21 +3,21 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;
 
-// Core domain layer
+// Hashing, encryption, and the error type that everything uses
 pub mod core;
 
-// Infrastructure layer
+// What nodes say to each other. The layers below build on this one.
+pub mod protocol;
+
+// The network, and the files that a node keeps
 pub mod infrastructure;
 
-// File transfer protocol layer
+// Sending, receiving and sharing files over the network
 pub mod file_transfer;
 
 // A running node, and how commands talk to it
 pub mod control;
 pub mod node;
 
-// Re-export specific items to avoid ambiguous glob re-exports
-pub use core::crypto;
-pub use core::domain::*;
-pub use core::traits::*;
-pub use infrastructure::{AppConfig, InMemoryEventPublisher, LibP2pNetworkService};
+pub use core::{DomainResult, crypto};
+pub use infrastructure::{AppConfig, LibP2pNetworkService};
