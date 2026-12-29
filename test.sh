@@ -33,7 +33,7 @@ run_unit_tests() {
     
     # Run non-integration tests
     echo "Running test modules..."
-    cargo test --test="crypto_*" --test="encryption_*" --test="file_*" --test="protocol_*" --test="codec_*" --test="sled_*"
+    cargo test --test="crypto_*" --test="encryption_*" --test="file_*" --test="codec_*"
 
     print_success "Unit tests completed"
 }

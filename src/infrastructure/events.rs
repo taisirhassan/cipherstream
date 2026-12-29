@@ -93,39 +93,6 @@ impl EventHandler for LoggingEventHandler {
             DomainEvent::PeerDisconnected { peer_id } => {
                 info!("Peer disconnected: {}", peer_id.as_str());
             }
-            DomainEvent::TransferStarted { transfer } => {
-                info!(
-                    "Transfer started: {} -> {}",
-                    transfer.sender.as_str(),
-                    transfer.receiver.as_str()
-                );
-            }
-            DomainEvent::TransferProgress {
-                transfer_id,
-                progress,
-            } => {
-                info!(
-                    "Transfer progress {}: {:.2}%",
-                    transfer_id.as_str(),
-                    progress.percentage
-                );
-            }
-            DomainEvent::TransferCompleted { transfer_id } => {
-                info!("Transfer completed: {}", transfer_id.as_str());
-            }
-            DomainEvent::TransferFailed {
-                transfer_id,
-                reason,
-            } => {
-                error!("Transfer failed {}: {}", transfer_id.as_str(), reason);
-            }
-            DomainEvent::ChunkReceived { transfer_id, chunk } => {
-                info!(
-                    "Chunk {} received for transfer {}",
-                    chunk.index,
-                    transfer_id.as_str()
-                );
-            }
         }
         Ok(())
     }

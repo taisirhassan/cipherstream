@@ -47,7 +47,6 @@ ring = "0.17"
 hex = "0.4"
 
 # Storage
-sled = "0.34"
 tempfile = "3.27"
 
 # CLI, errors and logging

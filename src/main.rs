@@ -24,7 +24,6 @@ use tracing_subscriber::{
 
 // Use new modular structure
 use cipherstream::{
-    application::ApplicationService,
     control,
     core::traits::{DomainResult, NetworkService},
     file_transfer::{AcceptPolicy, ContentId},
@@ -125,6 +124,7 @@ enum Commands {
     /// Get a file from all peers that share it, at the same time
     Get {
         /// ID of the file, as listed by "search"
+        #[arg(value_name = "ID")]
         file: String,
 
         /// Also ask this peer, given by its ID or address (repeatable)
@@ -347,8 +347,8 @@ async fn run(cli: Cli) -> DomainResult<()> {
                 config.network.bootstrap_peers.clear();
             }
 
-            // Initialize application service
-            let app_service = ApplicationService::new(config).await?;
+            config.validate()?;
+            config.ensure_directories()?;
             info!("Using data directory: {}", data_dir.display());
 
             let event_publisher = Arc::new(InMemoryEventPublisher::new());
@@ -358,8 +358,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
                 ask: interactive || console::can_ask(),
             };
             let ask = policy.ask && !interactive;
-            let config = app_service.config.clone();
-            let node = Node::start(config, event_publisher, dir, policy).await?;
+            let node = Node::start(Arc::new(config), event_publisher, dir, policy).await?;
             info!("Node started on port {}", port);
 
             // Returning, rather than being killed, flushes the log file

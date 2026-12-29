@@ -6,9 +6,6 @@ struct ReadmeExamples;
 // Core domain layer
 pub mod core;
 
-// Application layer
-pub mod application;
-
 // Infrastructure layer
 pub mod infrastructure;
 
@@ -20,10 +17,7 @@ pub mod control;
 pub mod node;
 
 // Re-export specific items to avoid ambiguous glob re-exports
-pub use application::{ApplicationService, FileSystemService};
 pub use core::crypto;
 pub use core::domain::*;
 pub use core::traits::*;
-pub use infrastructure::{
-    AppConfig, InMemoryEventPublisher, LibP2pNetworkService, RepositoryBuilder,
-};
+pub use infrastructure::{AppConfig, InMemoryEventPublisher, LibP2pNetworkService};

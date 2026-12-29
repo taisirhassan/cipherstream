@@ -70,7 +70,7 @@ fn cipherstream(dir: &Path) -> Command {
     command.current_dir(dir).args(["--data-dir", "."]);
     // Otherwise nodes ask questions in the terminal that the tests are run in
     command.stdin(Stdio::null());
-    // The caller's settings could name a real database, or change the log
+    // The caller's settings could change the log
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("CIPHERSTREAM_") {
             command.env_remove(name);
