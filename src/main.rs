@@ -11,7 +11,7 @@ use cipherstream::{
     protocol::ContentId,
 };
 use clap::Parser;
-use cli::{Cli, Commands, StartOptions};
+use cli::{Cli, Commands, FolderCommands, StartOptions};
 use console::{Progress, format_size};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,6 +66,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             console::print_found(&files);
         }
         Commands::Get { file, from, share } => get_file(data_dir, file, from, share).await?,
+        Commands::Folder(command) => folder(data_dir, command).await?,
         Commands::Transfers => {
             let transfers = control::transfers(data_dir).await?;
             console::print_transfers(&transfers);
@@ -209,6 +210,41 @@ async fn get_file(
     let end = control::get_file(data_dir, file, from, share, interrupted, report).await;
     drop(progress);
     console::report_end(&end?)
+}
+
+async fn folder(data_dir: &Path, command: FolderCommands) -> DomainResult<()> {
+    let hint = "To see its state, use: cipherstream folder list";
+    match command {
+        FolderCommands::Share { path, name } => {
+            let path = std::path::absolute(path)?;
+            let folder = control::share_folder(data_dir, path, name).await?;
+            let status = control::status(data_dir).await?;
+            println!("Sharing {} as {}", folder.path, folder.name);
+            println!(
+                "To get a copy, use: cipherstream folder sync {} {:?} FOLDER",
+                status.peer_id, folder.name
+            );
+            println!("{hint}");
+        }
+        FolderCommands::Sync { peer, name, path } => {
+            let path = std::path::absolute(path)?;
+            let folder = control::sync_folder(data_dir, peer, name, path).await?;
+            println!("Syncing {} to {}", folder.name, folder.path);
+            println!("{hint}");
+        }
+        FolderCommands::List => console::print_folders(&control::folders(data_dir).await?),
+        FolderCommands::Remove { path } => {
+            let path = std::path::absolute(path)?;
+            for folder in control::remove_folder(data_dir, path).await? {
+                let action = match folder.peer {
+                    Some(_) => "syncing",
+                    None => "sharing",
+                };
+                println!("Stopped {action} {}", folder.path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Look for peers with a network of its own, so this needs no running node

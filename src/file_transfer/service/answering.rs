@@ -20,6 +20,7 @@ impl Shared {
                 let search = blocking(move || Ok(index.search(&query)));
                 DataReply::Files(search.await.unwrap_or_default())
             }
+            DataRequest::Folder(name) => self.folders.answer(&name),
             DataRequest::Hashes { file, page } => match self.source(peer, file, None).await {
                 None => DataReply::NotOffered,
                 Some(source) => source
@@ -56,10 +57,14 @@ impl Shared {
         if let Some(offered) = self.offered_source(peer, file, received) {
             return Some(offered);
         }
-        let source = self.index.get(file)?.source.clone();
+        let mut sources = self.folders.sources(file);
+        sources.extend(self.index.get(file).map(|file| file.source.clone()));
+        if sources.is_empty() {
+            return None;
+        }
         // A file is not shared any more once it is changed, even where it is not
-        let find = blocking(move || Ok(source.0.is_current().then_some(source)));
-        find.await.ok()?
+        let find = move || Ok(sources.into_iter().find(|source| source.0.is_current()));
+        blocking(find).await.ok()?
     }
 
     /// Find a file that we have offered to a peer, and note how much of it it has

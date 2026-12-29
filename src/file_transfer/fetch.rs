@@ -300,7 +300,7 @@ async fn fetch(
             Err(FetchError::Interrupted(error.into()))
         }
         DataReply::Refused(reason) => Err(FetchError::Failed(printable(&reason))),
-        DataReply::Withdrawn | DataReply::Files(_) => {
+        DataReply::Withdrawn | DataReply::Files(_) | DataReply::Folder { .. } => {
             Err(FetchError::Failed("the sender sent a wrong reply".into()))
         }
     }

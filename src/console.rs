@@ -2,7 +2,10 @@
 
 use cipherstream::{
     DomainResult,
-    file_transfer::{Direction, FoundFile, MAX_FOUND, OwnFile, Transfer, TransferState, Transfers},
+    file_transfer::{
+        Direction, Folder, FolderState, FoundFile, MAX_FOUND, OwnFile, Transfer, TransferState,
+        Transfers,
+    },
     infrastructure::network::PeerStatus,
 };
 use std::io::IsTerminal;
@@ -102,6 +105,63 @@ pub fn print_found(files: &[FoundFile]) {
     }
 }
 
+pub fn print_folders(folders: &[Folder]) {
+    if folders.is_empty() {
+        println!("No folders are shared or synced");
+        return;
+    }
+    println!("{:>9}  {:>6}  FOLDER", "SIZE", "FILES");
+    for folder in folders {
+        let (size, files) = (format_size(folder.size), folder.files);
+        println!("{size:>9}  {files:>6}  {}", folder.name);
+        for line in describe_folder(folder) {
+            println!("{:19}{line}", "");
+        }
+    }
+}
+
+/// Where a folder is, and what is to know about it
+fn describe_folder(folder: &Folder) -> Vec<String> {
+    let mut lines = vec![folder.path.clone()];
+    lines.extend(folder.peer.as_ref().map(|peer| format!("shared by {peer}")));
+    lines.push(match (&folder.state, &folder.peer) {
+        (FolderState::Checking, _) => "looking at the files".into(),
+        (FolderState::Syncing, _) => {
+            let percent = percent_of(folder.done, folder.size);
+            let missing = count_files(folder.missing);
+            format!("{percent}% done, {missing} left to get")
+        }
+        (FolderState::Ready, None) => "shared".into(),
+        (FolderState::Ready, Some(_)) => "up to date".into(),
+        (FolderState::Failed(error), _) => format!("not up to date, trying again: {error}"),
+    });
+    if folder.kept > 0 {
+        let kept = count_files(folder.kept);
+        lines.push(format!("{kept} not copied, to keep what you have there"));
+    }
+    if folder.skipped > 0 {
+        let skipped = count_files(folder.skipped);
+        lines.push(format!(
+            "{skipped} left out, because of errors or their names"
+        ));
+    }
+    lines
+}
+
+fn count_files(count: usize) -> String {
+    match count {
+        1 => "1 file".into(),
+        count => format!("{count} files"),
+    }
+}
+
+fn percent_of(done: u64, size: u64) -> u64 {
+    match size {
+        0 => 0,
+        size => (u128::from(done) * 100 / u128::from(size)) as u64,
+    }
+}
+
 /// What a transfer is doing, or how it ended
 pub fn describe(transfer: &Transfer) -> String {
     let sending = transfer.direction == Direction::Sending;
@@ -134,8 +194,7 @@ pub fn percent(transfer: &Transfer) -> u64 {
     match transfer.size {
         // Also a file that is empty is not there until it is
         0 if transfer.state == TransferState::Done => 100,
-        0 => 0,
-        size => (u128::from(transfer.done) * 100 / u128::from(size)) as u64,
+        size => percent_of(transfer.done, size),
     }
 }
 
@@ -340,6 +399,33 @@ mod tests {
         ] {
             assert_eq!(parse_answer(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn folders_tell_what_is_missing() {
+        let mut folder = Folder {
+            name: "notes".into(),
+            path: "/notes".into(),
+            peer: Some("peer".into()),
+            files: 4,
+            size: 8,
+            missing: 1,
+            done: 2,
+            kept: 0,
+            skipped: 0,
+            state: FolderState::Syncing,
+        };
+        let lines = describe_folder(&folder);
+        assert_eq!(
+            lines,
+            ["/notes", "shared by peer", "25% done, 1 file left to get"]
+        );
+        (folder.kept, folder.skipped) = (2, 1);
+        folder.state = FolderState::Ready;
+        let lines = describe_folder(&folder);
+        assert_eq!(lines[2], "up to date");
+        assert!(lines[3].starts_with("2 files not copied"));
+        assert!(lines[4].starts_with("1 file left out"));
     }
 
     #[test]

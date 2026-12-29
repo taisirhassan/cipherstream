@@ -3,6 +3,7 @@
 use crate::protocol::{CHUNK_SIZE, ContentId, MAX_FILE_SIZE};
 use ring::digest::{Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ const HASHES_PER_PAGE: usize = CHUNK_SIZE / size_of::<Hash>();
 
 /// How long to keep what we have of a file that is not sent any more
 const ABANDONED_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Where files are kept until they are complete
+const PARTIAL_DIR: &str = ".cipherstream-partial";
 
 /// The hash of each chunk of a file
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,7 +120,7 @@ fn finish(context: Context) -> Hash {
 /// changed or replaced after that, nobody has agreed to send what it is then.
 ///
 /// It is not kept open, as there can be more of them than a process may open.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceFile {
     path: PathBuf,
     version: Version,
@@ -128,19 +132,19 @@ struct Version {
     size: u64,
     modified: Option<SystemTime>,
     /// Can be another one after the computer was restarted, so it is not stored
-    #[cfg(unix)]
     #[serde(skip)]
-    inode: (u64, u64),
+    inode: Option<(u64, u64)>,
 }
 
 impl Version {
     fn of(metadata: &Metadata) -> Self {
+        // Not known to every file system. Those before 1970 cannot be stored.
+        let modified = metadata.modified().ok();
+        let modified = modified.filter(|modified| *modified >= SystemTime::UNIX_EPOCH);
         Self {
             size: metadata.len(),
-            // Not known to every file system
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            inode: inode(metadata),
+            modified,
+            inode: Some(inode(metadata)),
         }
     }
 }
@@ -149,6 +153,19 @@ impl Version {
 fn inode(metadata: &Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
+}
+
+/// The standard library does not offer more than when a file was created
+#[cfg(windows)]
+fn inode(metadata: &Metadata) -> (u64, u64) {
+    use std::os::windows::fs::MetadataExt;
+    (metadata.creation_time(), 0)
+}
+
+/// Files are only told apart by their size and time
+#[cfg(not(any(unix, windows)))]
+fn inode(_: &Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
 impl SourceFile {
@@ -170,18 +187,30 @@ impl SourceFile {
     }
 
     /// Whether the file seems to be there as it was. This is only a hint, unlike
-    /// what [`Self::read_chunk`] returns.
+    /// what [`Self::read_chunk`] returns: if [`Self`] was stored in the meantime, it
+    /// can be another file with the same size and time.
     pub fn is_current(&self) -> bool {
-        fs::metadata(&self.path).is_ok_and(|metadata| {
-            let Version { size, modified, .. } = Version::of(&metadata);
-            metadata.is_file() && (size, modified) == (self.version.size, self.version.modified)
-        })
+        self.current().is_some()
     }
 
-    /// The same, but this also notices most files that only look the same. It does not
-    /// work after [`Self`] was stored.
+    /// The file as it is now, if [`Self::is_current`]. From then on, another one with
+    /// the same size and time is noticed.
+    pub fn current(&self) -> Option<Self> {
+        let current = Self::new(self.path.clone()).ok()?;
+        let mut version = current.version.clone();
+        version.inode = self.version.inode.and(version.inode);
+        (version == self.version).then_some(current)
+    }
+
+    /// The same, but this is never true if [`Self`] was stored
     pub fn is_unchanged(&self) -> bool {
-        fs::metadata(&self.path).is_ok_and(|metadata| Version::of(&metadata) == self.version)
+        self.version.inode.is_some() && self.is_current()
+    }
+
+    /// Whether the file was changed less than this long ago
+    pub fn is_recent(&self, age: Duration) -> bool {
+        let modified = self.version.modified;
+        modified.is_some_and(|modified| modified.elapsed().is_ok_and(|elapsed| elapsed < age))
     }
 
     /// Hash the file. This calls `progress` with the number of bytes read so far,
@@ -232,7 +261,7 @@ impl Downloads {
     /// Fails with [`io::ErrorKind::WouldBlock`] if another node uses the directory
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        let partial = dir.join(".cipherstream-partial");
+        let partial = dir.join(PARTIAL_DIR);
         create_private_dir(&partial)?;
         let lock = open_or_create(&partial.join("lock"))?;
         lock.try_lock()?;
@@ -245,23 +274,41 @@ impl Downloads {
         Ok(downloads)
     }
 
+    /// Whether this was used before. Otherwise it can be where a drive belongs that is
+    /// not connected.
+    pub fn is_in(dir: &Path) -> bool {
+        dir.join(PARTIAL_DIR).is_dir()
+    }
+
     /// Delete files that nothing was added to for so long that nobody is going to
     /// continue them
     pub fn discard_abandoned(&self) -> io::Result<()> {
+        self.discard_if(|_, metadata| {
+            let age = metadata.modified()?.elapsed().unwrap_or_default();
+            Ok(age > ABANDONED_AFTER)
+        })
+    }
+
+    /// Delete what was received of all files that are not `needed`
+    pub fn discard_others(&self, needed: &HashSet<ContentId>) -> io::Result<()> {
+        self.discard_if(|id, _| Ok(!needed.contains(&id)))
+    }
+
+    fn discard_if(
+        &self,
+        is_useless: impl Fn(ContentId, Metadata) -> io::Result<bool>,
+    ) -> io::Result<()> {
         // Not while one of them is being continued
         let _lock = self.lock.lock().unwrap();
         for entry in fs::read_dir(&self.partial)? {
             let entry = entry?;
             // If somebody has put something else here, it is not ours to delete
             let name = entry.file_name();
-            if name.to_str().and_then(ContentId::from_hex).is_none() {
+            let Some(id) = name.to_str().and_then(ContentId::from_hex) else {
                 continue;
-            }
-            let is_abandoned = |metadata: Metadata| {
-                let age = metadata.modified()?.elapsed().unwrap_or_default();
-                Ok(age > ABANDONED_AFTER)
             };
-            if entry.metadata().and_then(is_abandoned).unwrap_or(false) {
+            let metadata = entry.metadata();
+            if metadata.and_then(|m| is_useless(id, m)).unwrap_or(false) {
                 // Trying again next time is good enough
                 let _ = fs::remove_file(entry.path());
             }
@@ -410,23 +457,48 @@ impl PartialFile {
         self.file.write_all(chunk)
     }
 
-    /// Give the complete file its name, or if that is taken, a similar one.
-    /// Returns where it is.
-    pub fn finish(self, name: &str) -> io::Result<PathBuf> {
+    /// The file is complete, and now has to be moved to where it belongs. Dropping
+    /// what this returns deletes it.
+    fn complete(self) -> io::Result<(TempPath, Metadata)> {
         // Cuts off anything that was there before
         self.file.set_len(self.hashes.size)?;
         self.file.sync_all()?;
         let partial = self.downloads.partial_path(self.hashes.id());
+        let metadata = self.file.metadata()?;
         #[cfg(unix)]
-        if inode(&fs::symlink_metadata(&partial)?) != inode(&self.file.metadata()?) {
+        if inode(&fs::symlink_metadata(&partial)?) != inode(&metadata) {
             return Err(io::Error::other("somebody has replaced the file"));
         }
-        drop(self.file);
+        Ok((TempPath::try_from_path(partial)?, metadata))
+    }
 
-        let mut partial = TempPath::try_from_path(partial)?;
+    /// Move the complete file to `path`, where there must be nothing except for
+    /// `replaced`. Otherwise this fails with [`io::ErrorKind::AlreadyExists`].
+    pub fn finish_at(self, path: PathBuf, replaced: Option<&SourceFile>) -> io::Result<SourceFile> {
+        let (partial, metadata) = self.complete()?;
+        let version = Version::of(&metadata);
+        let result = match replaced {
+            Some(file) if file.is_unchanged() => partial.persist(&path),
+            _ => partial.persist_noclobber(&path),
+        };
+        match result {
+            Ok(()) => Ok(SourceFile { path, version }),
+            Err(e) => {
+                // Dropping it would delete the file
+                let _ = e.path.keep();
+                Err(e.error)
+            }
+        }
+    }
+
+    /// Give the complete file its name, or if that is taken, a similar one.
+    /// Returns where it is.
+    pub fn finish(self, name: &str) -> io::Result<PathBuf> {
+        let dir = self.downloads.dir.clone();
+        let (mut partial, _) = self.complete()?;
         let mut number = 0;
         loop {
-            let path = self.downloads.dir.join(numbered(name, number));
+            let path = dir.join(numbered(name, number));
             match partial.persist_noclobber(&path) {
                 Ok(()) => return Ok(path),
                 Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -702,6 +774,32 @@ mod tests {
 
         assert_eq!(numbered(".profile", 1), ".profile (1)");
         assert_eq!(numbered("README", 2), "README (2)");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_known_version_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = open_downloads(dir.path());
+        let path = dir.path().join("file");
+        fs::write(&path, b"known").unwrap();
+        let known = SourceFile::new(path.clone()).unwrap();
+        // It has the same size and time
+        let other = dir.path().join("other");
+        fs::write(&other, b"other").unwrap();
+        let file = File::options().write(true).open(&other).unwrap();
+        file.set_modified(known.version.modified.unwrap()).unwrap();
+        fs::rename(&other, &path).unwrap();
+
+        let (partial, _) = open_partial(&downloads, b"");
+        let error = partial.finish_at(path.clone(), Some(&known)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        let known = SourceFile::new(path.clone()).unwrap();
+        let (partial, _) = open_partial(&downloads, b"");
+        let placed = partial.finish_at(path.clone(), Some(&known)).unwrap();
+        assert!(placed.is_unchanged());
+        assert_eq!(fs::read(&path).unwrap(), b"");
     }
 
     #[test]

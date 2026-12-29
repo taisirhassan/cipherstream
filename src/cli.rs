@@ -77,6 +77,9 @@ pub enum Commands {
         #[arg(long)]
         share: bool,
     },
+    /// Share folders, and keep copies of those that others share
+    #[command(subcommand)]
+    Folder(FolderCommands),
     /// List the files that are being sent and received, and recent ones
     Transfers,
     /// Accept a file that another peer wants to send
@@ -114,6 +117,41 @@ pub enum Commands {
         /// Port to bind temporarily (0 picks a free one)
         #[arg(short, long, default_value_t = 0)]
         port: u16,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum FolderCommands {
+    /// Share a folder with everybody: any peer that connects to the running node and
+    /// knows its name can get what is in it, without asking. Hidden files and links
+    /// are left out.
+    Share {
+        #[arg(value_name = "FOLDER")]
+        path: PathBuf,
+
+        /// What others use to get it [default: name of the folder]
+        #[arg(short, long)]
+        name: Option<String>,
+    },
+    /// Keep a copy of a folder that a peer shares, which gets all new and changed
+    /// files. Nothing is deleted from it, and files that you change stay as they are.
+    Sync {
+        /// Peer ID or address, for example /ip4/192.0.2.1/tcp/8000
+        peer: String,
+
+        /// Name that the peer shares the folder by
+        name: String,
+
+        /// Where to keep the copy
+        #[arg(value_name = "FOLDER")]
+        path: PathBuf,
+    },
+    /// List the folders that the running node shares or syncs
+    List,
+    /// Stop sharing or syncing a folder. The files in it stay.
+    Remove {
+        #[arg(value_name = "FOLDER")]
+        path: PathBuf,
     },
 }
 

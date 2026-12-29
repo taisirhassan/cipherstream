@@ -9,7 +9,7 @@
 //! done.
 
 use crate::core::{DomainResult, crypto};
-use crate::file_transfer::{FoundFile, OwnFile, Transfer, Transfers};
+use crate::file_transfer::{Folder, FoundFile, OwnFile, Transfer, Transfers};
 use crate::infrastructure::{
     data_dir::DataDir,
     network::{LibP2pNetworkService, NodeStatus, PeerStatus, parse_peer},
@@ -80,6 +80,17 @@ enum Request {
         from: Vec<String>,
         share: bool,
     },
+    ShareFolder {
+        path: PathBuf,
+        name: Option<String>,
+    },
+    SyncFolder {
+        peer: String,
+        name: String,
+        path: PathBuf,
+    },
+    RemoveFolder(PathBuf),
+    Folders,
     Transfers,
     Answer {
         id: u64,
@@ -321,6 +332,15 @@ async fn handle(request: Request, services: &Services) -> DomainResult<Value> {
             let from = parse_peers(&from)?;
             serde_json::to_value(transfers.search(Query::Name(text), &from).await?)?
         }
+        Request::ShareFolder { path, name } => {
+            serde_json::to_value(transfers.share_folder(path, name).await?)?
+        }
+        Request::SyncFolder { peer, name, path } => {
+            let folder = transfers.sync_folder(parse_peer(&peer)?, name, path);
+            serde_json::to_value(folder.await?)?
+        }
+        Request::RemoveFolder(path) => serde_json::to_value(transfers.remove_folder(path).await?)?,
+        Request::Folders => serde_json::to_value(transfers.folders())?,
         Request::Transfers => serde_json::to_value(transfers.list())?,
         Request::Answer { id, accept } => transfers.answer(id, accept)?.into(),
         Request::Cancel(id) => transfers.cancel(id)?.into(),
@@ -530,6 +550,33 @@ pub async fn shared_files(dir: &Path) -> DomainResult<Vec<OwnFile>> {
 /// with this text in their name
 pub async fn search(dir: &Path, text: String, from: Vec<String>) -> DomainResult<Vec<FoundFile>> {
     send(dir, Request::Search { text, from }).await
+}
+
+/// Have the node that is running in `dir` share what is in a folder with everybody
+pub async fn share_folder(dir: &Path, path: PathBuf, name: Option<String>) -> DomainResult<Folder> {
+    send(dir, Request::ShareFolder { path, name }).await
+}
+
+/// Have the node that is running in `dir` keep a copy of a folder in `path`, which a
+/// peer shares by this name
+pub async fn sync_folder(
+    dir: &Path,
+    peer: String,
+    name: String,
+    path: PathBuf,
+) -> DomainResult<Folder> {
+    send(dir, Request::SyncFolder { peer, name, path }).await
+}
+
+/// Have the node that is running in `dir` neither share a folder nor sync it any more.
+/// Returns what it did.
+pub async fn remove_folder(dir: &Path, path: PathBuf) -> DomainResult<Vec<Folder>> {
+    send(dir, Request::RemoveFolder(path)).await
+}
+
+/// Get the folders that the node that is running in `dir` shares or syncs
+pub async fn folders(dir: &Path) -> DomainResult<Vec<Folder>> {
+    send(dir, Request::Folders).await
 }
 
 /// Get the transfers of the node that is running in `dir`

@@ -8,10 +8,11 @@
 //! `search`, and get them as in `getting`.
 //!
 //! This is what all of that has in common: the list of transfers, and how many of
-//! them may be under way.
+//! them may be under way. Whole folders are not among the transfers, see `folders`.
 
 mod answering;
 mod entries;
+mod folders;
 mod getting;
 mod receiving;
 mod retries;
@@ -20,10 +21,13 @@ mod sending;
 mod sharing;
 
 use self::entries::{Entries, Entry, Event, Stop};
+use self::folders::Folders;
+pub use self::folders::{Folder, FolderState};
 pub use self::search::{FoundFile, MAX_FOUND};
 use self::sending::Outgoing;
 pub use self::sharing::OwnFile;
 use super::files::{Downloads, SourceFile};
+use super::folders::FolderStore;
 use super::history::History;
 use super::index::Index;
 use super::transfer::{AcceptPolicy, Direction, Transfer, TransferState};
@@ -70,6 +74,10 @@ impl Transfers {
         let index = blocking(move || Index::open(dir))
             .await
             .map_err(|e| format!("Failed to read which files are shared: {e}"))?;
+        let dir = data_dir.clone();
+        let (store, folders) = blocking(move || FolderStore::open(dir))
+            .await
+            .map_err(|e| format!("Failed to read which folders there are: {e}"))?;
         // Last, as this cannot be done again if something else fails
         let requests = network
             .take_requests()
@@ -79,10 +87,12 @@ impl Transfers {
             data_dir,
             downloads,
             index: Arc::new(index),
+            folders: Folders::new(store),
             policy,
             entries: Mutex::new(Entries::new(history)),
             changed: watch::Sender::new(()),
         });
+        shared.restore_folders(folders);
         let requests = tokio::spawn(shared.clone().handle_requests(requests));
         Ok(Self {
             shared,
@@ -225,6 +235,7 @@ impl Transfers {
 impl Drop for Transfers {
     fn drop(&mut self) {
         self.requests.abort();
+        self.shared.folders.close();
         let mut entries = self.shared.entries();
         entries.closed = true;
         for entry in entries.by_id.values() {
@@ -251,6 +262,7 @@ struct Shared {
     data_dir: Arc<DataDir>,
     downloads: Arc<Downloads>,
     index: Arc<Index>,
+    folders: Folders,
     policy: AcceptPolicy,
     entries: Mutex<Entries>,
     changed: watch::Sender<()>,
@@ -399,7 +411,7 @@ async fn open_downloads(dir: PathBuf) -> DomainResult<Arc<Downloads>> {
                 return Err(format!("Failed to use {}: {e}", dir.display()).into());
             }
             Err(_) if attempts == 0 => {
-                let error = "Another node stores its files in";
+                let error = "This node or another one stores its files already in";
                 return Err(format!("{error} {}", dir.display()).into());
             }
             Err(_) => attempts -= 1,

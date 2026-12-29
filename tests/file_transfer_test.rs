@@ -3,7 +3,8 @@
 use cipherstream::{
     AppConfig, LibP2pNetworkService,
     file_transfer::{
-        AcceptPolicy, Direction, FoundFile, Transfer, TransferState, Transfers,
+        AcceptPolicy, Direction, Folder, FolderState, FoundFile, Transfer, TransferState,
+        Transfers,
         files::{ChunkHashes, SourceFile},
     },
     infrastructure::{data_dir::DataDir, network::IncomingRequest},
@@ -19,8 +20,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -567,6 +571,10 @@ impl Attacker {
                     DataRequest::Chunk { .. } => chunk(),
                     DataRequest::Withdraw(_) => DataReply::Withdrawn,
                     DataRequest::Search(_) => DataReply::Files(self.shared.clone()),
+                    DataRequest::Folder(_) => {
+                        let (listing, size) = (hashes.id(), hashes.size());
+                        DataReply::Folder { listing, size }
+                    }
                 };
                 self.network.reply_with_data(channel, reply);
             }
@@ -709,6 +717,376 @@ async fn a_file_is_shared_once_whatever_its_path_looks_like() {
         let removed = transfers.unshare(&notes.path).await.unwrap();
         assert_eq!(removed.file, other.file);
     }
+}
+
+/// Where the folders of a peer are in the tests
+impl Peer {
+    fn folder(&self) -> PathBuf {
+        let path = self.dir.path().join("folder");
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// Write to a file in the folder, which has not changed for a while after that
+    fn put(&self, path: &str, contents: &[u8]) {
+        let path = self.folder().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        // Each time another one
+        static AGE: AtomicU64 = AtomicU64::new(1000);
+        let age = Duration::from_secs(AGE.fetch_sub(1, Ordering::Relaxed));
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    fn contents_of(&self, path: &str) -> String {
+        fs::read_to_string(self.folder().join(path)).unwrap()
+    }
+
+    async fn share_folder(&self) {
+        let shared = self.transfers().share_folder(self.folder(), None).await;
+        assert_eq!(shared.unwrap().name, "folder");
+    }
+
+    async fn sync_with(&self, peer: &Peer) -> Result<Folder, String> {
+        let addr = peer.addr.clone();
+        let folder = self
+            .transfers()
+            .sync_folder(addr, "folder".into(), self.folder());
+        folder.await.map_err(|e| e.to_string())
+    }
+
+    /// Wait until the last folder is like this, which can take several looks at it
+    async fn folder_until(&self, wanted: impl Fn(&Folder) -> bool) -> Folder {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            self.transfers().check_folders();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let folder = self.transfers().folders().pop().unwrap();
+            if wanted(&folder) {
+                return folder;
+            }
+            assert!(std::time::Instant::now() < deadline, "{folder:?}");
+        }
+    }
+
+    /// Wait until a file has these contents, as in the folder of `sharer`
+    async fn wait_for_file(&self, sharer: &Peer, path: &str, contents: &str) {
+        let path = self.folder().join(path);
+        let is_there = |_: &Folder| {
+            sharer.transfers().check_folders();
+            fs::read(&path).is_ok_and(|found| found == contents.as_bytes())
+        };
+        self.folder_until(is_there).await;
+    }
+}
+
+fn is_ready(folder: &Folder) -> bool {
+    folder.state == FolderState::Ready
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_a_folder_follows_it() {
+    let (sharer, other) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let error = other.sync_with(&sharer).await.unwrap_err();
+    assert!(
+        error.contains("does not share a folder named folder"),
+        "{error}"
+    );
+    let large = contents(3 * CHUNK_SIZE + 1);
+    sharer.put("large.bin", &large);
+    // The same contents twice
+    for path in ["a.txt", "sub/ünï/a.txt"] {
+        sharer.put(path, b"hello");
+    }
+    sharer.put("empty", b"");
+    sharer.put(".hidden", b"secret");
+    sharer.put(".git/config", b"secret");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        sharer.file("secret", b"secret"),
+        sharer.folder().join("link"),
+    )
+    .unwrap();
+    sharer.share_folder().await;
+    let shared = sharer.folder_until(is_ready).await;
+    assert_eq!((shared.files, shared.skipped), (4, 0));
+    assert_eq!(shared.size, large.len() as u64 + 10);
+
+    other.sync_with(&sharer).await.unwrap();
+    let copy = other.folder_until(is_ready).await;
+    assert_eq!((copy.files, copy.size), (shared.files, shared.size));
+    assert_eq!((copy.missing, copy.done, copy.kept), (0, copy.size, 0));
+    assert_eq!(copy.peer, Some(sharer.id()));
+    assert!(fs::read(other.folder().join("large.bin")).unwrap() == large);
+    assert_eq!(other.contents_of("sub/ünï/a.txt"), "hello");
+    assert_eq!(files_in(&other.folder()), ["a.txt", "empty", "large.bin"]);
+
+    // New and changed files arrive, but nothing is deleted
+    sharer.put("a.txt", b"hello again");
+    sharer.put("sub/new.txt", b"new");
+    fs::remove_file(sharer.folder().join("empty")).unwrap();
+    sharer
+        .folder_until(|folder| folder.files == 4 && folder.size > shared.size)
+        .await;
+    other.wait_for_file(&sharer, "a.txt", "hello again").await;
+    other.wait_for_file(&sharer, "sub/new.txt", "new").await;
+    let copy = other.folder_until(is_ready).await;
+    assert_eq!((copy.files, copy.missing), (4, 0));
+    assert_eq!(other.contents_of("empty"), "");
+    // Nothing temporary is left
+    let partial = other.folder().join(".cipherstream-partial");
+    assert_eq!(files_in(&partial), ["lock"]);
+
+    // It ends for both, and all files stay
+    for peer in [&sharer, &other] {
+        let removed = peer.transfers().remove_folder(peer.folder()).await;
+        assert_eq!(removed.unwrap().len(), 1);
+        assert!(peer.transfers().remove_folder(peer.folder()).await.is_err());
+        assert!(peer.transfers().folders().is_empty());
+        assert_eq!(peer.contents_of("a.txt"), "hello again");
+    }
+    assert!(other.sync_with(&sharer).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_keeps_what_its_user_has_changed() {
+    let (sharer, other) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    for path in ["changed", "deleted", "same", "other", "dir", "in/the/way"] {
+        sharer.put(path, b"shared");
+    }
+    // Some of it is there before
+    other.put("same", b"shared");
+    other.put("other", b"OTHERS");
+    other.put("dir/file", b"mine");
+    other.put("in/the", b"mine");
+    other.put("own", b"mine");
+    sharer.share_folder().await;
+    sharer.folder_until(is_ready).await;
+    other.sync_with(&sharer).await.unwrap();
+    let copy = other.folder_until(is_ready).await;
+    assert_eq!((copy.files, copy.kept, copy.missing), (6, 3, 0));
+    assert_eq!(other.contents_of("other"), "OTHERS");
+
+    // Of the same size, and of another one
+    other.put("changed", b"SHARED");
+    fs::remove_file(other.folder().join("deleted")).unwrap();
+    for path in ["changed", "other", "same"] {
+        sharer.put(path, b"shared again");
+    }
+    other.wait_for_file(&sharer, "same", "shared again").await;
+    other.wait_for_file(&sharer, "deleted", "shared").await;
+    let copy = other.folder_until(is_ready).await;
+    assert_eq!(copy.kept, 4);
+    assert_eq!(other.contents_of("changed"), "SHARED");
+    assert_eq!(other.contents_of("other"), "OTHERS");
+    for path in ["dir/file", "in/the", "own"] {
+        assert_eq!(other.contents_of(path), "mine");
+    }
+
+    // Until the user moves it away
+    fs::remove_file(other.folder().join("changed")).unwrap();
+    other
+        .wait_for_file(&sharer, "changed", "shared again")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_go_on_after_a_restart() {
+    let (mut sharer, mut other) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    sharer.put("a.txt", b"first");
+    sharer.put("b.txt", b"first");
+    sharer.share_folder().await;
+    sharer.folder_until(is_ready).await;
+    other.sync_with(&sharer).await.unwrap();
+    other.folder_until(is_ready).await;
+
+    // Both change while the nodes do not run
+    other = other.restart(ask()).await;
+    sharer = sharer.restart(ask()).await;
+    sharer.put("a.txt", b"second");
+    other.put("b.txt", b"mine");
+    sharer.put("b.txt", b"second");
+    other.wait_for_file(&sharer, "a.txt", "second").await;
+    let copy = other
+        .folder_until(|copy| is_ready(copy) && copy.kept == 1)
+        .await;
+    assert_eq!(copy.peer, Some(sharer.id()));
+    assert_eq!(other.contents_of("b.txt"), "mine");
+
+    // A drive that is not connected leaves an empty directory at best
+    let elsewhere = other.dir.path().join("elsewhere");
+    fs::rename(other.folder(), &elsewhere).unwrap();
+    let is_missing = |folder: &Folder| match &folder.state {
+        FolderState::Failed(error) => error.contains("not there"),
+        _ => false,
+    };
+    other.folder_until(is_missing).await;
+    assert!(files_in(&other.folder()).is_empty());
+    fs::remove_dir(other.folder()).unwrap();
+    fs::rename(&elsewhere, other.dir.path().join("folder")).unwrap();
+    other.folder_until(is_ready).await;
+
+    // A folder that was removed does not come back
+    other
+        .transfers()
+        .remove_folder(other.folder())
+        .await
+        .unwrap();
+    other = other.restart(ask()).await;
+    assert!(other.transfers().folders().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_was_interrupted_still_gets_updates() {
+    let (sharer, mut other) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    sharer.put("a.txt", b"first");
+    sharer.put("b.txt", b"other");
+    sharer.share_folder().await;
+    sharer.folder_until(is_ready).await;
+    other.sync_with(&sharer).await.unwrap();
+    other.folder_until(is_ready).await;
+
+    // It is going to get this version, but does not note that it has got it
+    sharer.put("a.txt", b"the second");
+    sharer.folder_until(|folder| folder.size == 15).await;
+    fs::remove_file(sharer.folder().join("a.txt")).unwrap();
+    let has_failed = |folder: &Folder| matches!(folder.state, FolderState::Failed(_));
+    other.folder_until(has_failed).await;
+    other.put("a.txt", b"the second");
+    other = other.restart(ask()).await;
+
+    // By then, it is not in the list for a while
+    sharer
+        .folder_until(|folder| is_ready(folder) && folder.files == 1)
+        .await;
+    let copy = other.folder_until(is_ready).await;
+    assert_eq!((copy.files, copy.kept), (1, 0));
+    other = other.restart(ask()).await;
+    sharer.put("a.txt", b"third");
+    other.wait_for_file(&sharer, "a.txt", "third").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_can_be_removed_and_shared_at_the_same_time() {
+    let mut peer = Peer::start(ask()).await;
+    for _ in 0..20 {
+        let transfers = peer.transfers();
+        let share = || transfers.share_folder(peer.folder(), None);
+        // One of them may be too early
+        let _ = tokio::join!(share(), transfers.remove_folder(peer.folder()), share());
+    }
+    let folders = peer.transfers().folders().len();
+    peer = peer.restart(ask()).await;
+    assert_eq!(peer.transfers().folders().len(), folders);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
+async fn a_shared_folder_survives_problems_on_the_disk() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let sharer = Peer::start(ask()).await;
+    sharer.put("a.txt", b"a");
+    sharer.share_folder().await;
+    sharer.folder_until(is_ready).await;
+    let failed_with = |text: &'static str| {
+        move |folder: &Folder| match &folder.state {
+            FolderState::Failed(error) => error.contains(text),
+            _ => false,
+        }
+    };
+
+    // A new list that cannot be stored is stored later, even if nothing else changes
+    let store = sharer.dir.path().join("folders");
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o500)).unwrap();
+    sharer.put("b.txt", b"b");
+    sharer.folder_until(failed_with("ermission denied")).await;
+    // It would be shared again after a restart, so this has not worked either
+    let removed = sharer.transfers().remove_folder(sharer.folder()).await;
+    assert!(removed.is_err());
+    assert_eq!(sharer.transfers().folders().len(), 1);
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(sharer.folder_until(is_ready).await.files, 2);
+
+    // The drive is gone, and something else is there
+    let folder = sharer.folder();
+    let elsewhere = sharer.dir.path().join("elsewhere");
+    fs::rename(&folder, &elsewhere).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let gone = sharer.folder_until(failed_with("files are gone")).await;
+    assert_eq!(gone.files, 2);
+    fs::remove_dir(&folder).unwrap();
+    symlink(&elsewhere, &folder).unwrap();
+    sharer.folder_until(failed_with("link to another")).await;
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&elsewhere, &folder).unwrap();
+    assert_eq!(sharer.folder_until(is_ready).await.files, 2);
+    sharer.transfers().remove_folder(folder).await.unwrap();
+    assert!(sharer.transfers().folders().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_folders_can_follow_each_other() {
+    let (a, b) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    a.put("a.txt", b"from a");
+    b.put("b.txt", b"from b");
+    for peer in [&a, &b] {
+        peer.share_folder().await;
+        peer.folder_until(is_ready).await;
+    }
+    a.sync_with(&b).await.unwrap();
+    b.sync_with(&a).await.unwrap();
+    // Both have to look for what the other one has got
+    let both = async |path: &str, contents: &str| {
+        tokio::join!(
+            a.wait_for_file(&b, path, contents),
+            b.wait_for_file(&a, path, contents)
+        );
+    };
+    both("a.txt", "from a").await;
+    both("b.txt", "from b").await;
+    a.put("a.txt", b"changed by a");
+    both("a.txt", "changed by a").await;
+    // Once each knows that the other one has the same version. Before that, this
+    // would be another file.
+    let size = "changed by a".len() + "from b".len();
+    let settled = |folder: &Folder| {
+        // Each has to go on for the other one
+        for peer in [&a, &b] {
+            peer.transfers().check_folders();
+        }
+        folder.done == size as u64 && folder.size == folder.done
+    };
+    tokio::join!(a.folder_until(settled), b.folder_until(settled));
+    b.put("a.txt", b"then by b");
+    both("a.txt", "then by b").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_our_secrets_is_not_shared() {
+    let peer = Peer::start(ask()).await;
+    let share = |path: &Path, name: Option<&str>| {
+        let share = peer
+            .transfers()
+            .share_folder(path.into(), name.map(Into::into));
+        async { share.await.map_err(|e| e.to_string()) }
+    };
+    for path in [peer.dir.path(), peer.dir.path().parent().unwrap()] {
+        let error = share(path, None).await.unwrap_err();
+        assert!(error.contains("which is secret"), "{error}");
+    }
+    for name in ["folders", "shared"] {
+        let error = share(&peer.dir.path().join(name), None).await.unwrap_err();
+        assert!(error.contains("its own files"), "{error}");
+    }
+    assert!(share(&peer.file("a.txt", b""), None).await.is_err());
+    assert!(share(&peer.folder(), Some("a/b")).await.is_err());
+    share(&peer.folder(), Some("name")).await.unwrap();
+    assert!(share(&peer.folder(), Some("other")).await.is_err());
+    let other = peer.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    assert!(share(&other, Some("name")).await.is_err());
+    assert_eq!(peer.transfers().folders().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

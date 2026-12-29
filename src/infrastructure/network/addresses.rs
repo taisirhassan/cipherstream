@@ -80,7 +80,7 @@ pub fn parse_peer(peer: &str) -> DomainResult<Multiaddr> {
 }
 
 /// The peer ID at the end of an address, if it has one
-pub(super) fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
+pub(crate) fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
     match addr.iter().last() {
         Some(Protocol::P2p(peer_id)) => Some(peer_id),
         _ => None,

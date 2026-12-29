@@ -8,6 +8,7 @@ mod behaviour;
 mod swarm;
 
 pub use self::addresses::parse_peer;
+pub(crate) use self::addresses::peer_id_of;
 use self::behaviour::build_swarm;
 use self::swarm::{NetworkCommand, Outcome, Reply, SwarmTask};
 use crate::core::DomainResult;
@@ -154,8 +155,8 @@ impl LibP2pNetworkService {
             .await
     }
 
-    /// Search for files that a peer shares, get data of one that it shares or has
-    /// offered, or withdraw our own offer
+    /// Ask which files a peer shares, get data of one that it shares or has offered,
+    /// or withdraw our own offer
     pub async fn request_data(
         &self,
         peer_id: PeerId,
