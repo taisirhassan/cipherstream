@@ -4,8 +4,8 @@
 //! `sending`. The receiver decides, fetches the chunks it does not have yet, and
 //! verifies them, see `receiving`. The messages are in [`crate::protocol`].
 //!
-//! Files can also be shared with everybody, see `sharing`. Others find them with
-//! `search`, and get them as in `getting`.
+//! Files can also be shared, with everybody or only with some peers, see `sharing`.
+//! Those find them with `search`, and get them as in `getting`.
 //!
 //! This is what all of that has in common: the list of transfers, and how many of
 //! them may be under way. Whole folders are not among the transfers, see `folders`.

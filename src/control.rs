@@ -9,7 +9,7 @@
 //! done.
 
 use crate::core::{DomainResult, crypto};
-use crate::file_transfer::{Folder, FoundFile, OwnFile, Transfer, Transfers};
+use crate::file_transfer::{Access, Folder, FoundFile, OwnFile, Transfer, Transfers};
 use crate::infrastructure::{
     data_dir::DataDir,
     network::{LibP2pNetworkService, NodeStatus, PeerStatus, parse_peer},
@@ -68,7 +68,10 @@ enum Request {
         path: PathBuf,
         peer: String,
     },
-    Share(PathBuf),
+    Share {
+        path: PathBuf,
+        access: Access,
+    },
     Unshare(String),
     Shared,
     Search {
@@ -78,11 +81,12 @@ enum Request {
     Get {
         file: String,
         from: Vec<String>,
-        share: bool,
+        share: Option<Access>,
     },
     ShareFolder {
         path: PathBuf,
         name: Option<String>,
+        access: Access,
     },
     SyncFolder {
         peer: String,
@@ -223,7 +227,7 @@ async fn answer(mut stream: TcpStream, token: &str, services: &Services) -> Doma
     let request = match message.request {
         request @ (Request::Send { .. }
         | Request::Get { .. }
-        | Request::Share(_)
+        | Request::Share { .. }
         | Request::Watch) => request,
         request => {
             // Nobody wants a peer to be looked up any more then
@@ -247,9 +251,9 @@ async fn answer(mut stream: TcpStream, token: &str, services: &Services) -> Doma
             let file = ContentId::from_hex(&file).ok_or("This is not the ID of a file")?;
             transfers.get_shared(file, parse_peers(&from)?, share).await
         }),
-        Request::Share(path) => {
+        Request::Share { path, access } => {
             return tokio::select! {
-                result = share(&mut writer, transfers, path) => result,
+                result = share(&mut writer, transfers, path, access) => result,
                 _ = hung_up => Ok(()),
             };
         }
@@ -291,8 +295,9 @@ async fn share(
     stream: &mut (impl AsyncWrite + Unpin),
     transfers: &Transfers,
     path: PathBuf,
+    access: Access,
 ) -> DomainResult<()> {
-    let mut shared = pin!(transfers.share(path));
+    let mut shared = pin!(transfers.share(path, access));
     loop {
         match tokio::time::timeout(MAX_REPORT_INTERVAL, &mut shared).await {
             Err(_) => write_reply(stream, Ok(Value::Null)).await?,
@@ -323,7 +328,7 @@ async fn handle(request: Request, services: &Services) -> DomainResult<Value> {
             let peer = network.connect_to_peer(parse_peer(&peer)?).await?;
             serde_json::to_value(peer.to_string())?
         }
-        Request::Send { .. } | Request::Get { .. } | Request::Share(_) | Request::Watch => {
+        Request::Send { .. } | Request::Get { .. } | Request::Share { .. } | Request::Watch => {
             unreachable!("handled by the caller")
         }
         Request::Unshare(file) => serde_json::to_value(transfers.unshare(&file).await?)?,
@@ -332,8 +337,8 @@ async fn handle(request: Request, services: &Services) -> DomainResult<Value> {
             let from = parse_peers(&from)?;
             serde_json::to_value(transfers.search(Query::Name(text), &from).await?)?
         }
-        Request::ShareFolder { path, name } => {
-            serde_json::to_value(transfers.share_folder(path, name).await?)?
+        Request::ShareFolder { path, name, access } => {
+            serde_json::to_value(transfers.share_folder(path, name, access).await?)?
         }
         Request::SyncFolder { peer, name, path } => {
             let folder = transfers.sync_folder(parse_peer(&peer)?, name, path);
@@ -446,13 +451,13 @@ pub async fn send_file(
 }
 
 /// Have the node that is running in `dir` get a file from all peers that share it,
-/// including `from`, and share it as well if that is wanted. Otherwise this does the
-/// same as [`send_file`].
+/// including `from`, and then share it with whoever `share` allows. Otherwise this
+/// does the same as [`send_file`].
 pub async fn get_file(
     dir: &Path,
     file: String,
     from: Vec<String>,
-    share: bool,
+    share: Option<Access>,
     cancelled: impl Future,
     report: impl FnMut(&Transfer),
 ) -> DomainResult<Transfer> {
@@ -524,10 +529,11 @@ async fn stop_following(dir: &Path, id: u64) -> Box<dyn Error + Send + Sync> {
     }
 }
 
-/// Have the node that is running in `dir` share a file with everybody. That is
-/// cancelled if this is dropped before it returns, unless it was done just then.
-pub async fn share_file(dir: &Path, path: PathBuf) -> DomainResult<OwnFile> {
-    let mut replies = Replies::to(dir, Request::Share(path)).await?;
+/// Have the node that is running in `dir` share a file with whoever `access` allows.
+/// That is cancelled if this is dropped before it returns, unless it was done just
+/// then.
+pub async fn share_file(dir: &Path, path: PathBuf, access: Access) -> DomainResult<OwnFile> {
+    let mut replies = Replies::to(dir, Request::Share { path, access }).await?;
     loop {
         if let Some(own) = next_reply(&mut replies.reader).await? {
             return Ok(own);
@@ -552,9 +558,15 @@ pub async fn search(dir: &Path, text: String, from: Vec<String>) -> DomainResult
     send(dir, Request::Search { text, from }).await
 }
 
-/// Have the node that is running in `dir` share what is in a folder with everybody
-pub async fn share_folder(dir: &Path, path: PathBuf, name: Option<String>) -> DomainResult<Folder> {
-    send(dir, Request::ShareFolder { path, name }).await
+/// Have the node that is running in `dir` share what is in a folder with whoever
+/// `access` allows
+pub async fn share_folder(
+    dir: &Path,
+    path: PathBuf,
+    name: Option<String>,
+    access: Access,
+) -> DomainResult<Folder> {
+    send(dir, Request::ShareFolder { path, name, access }).await
 }
 
 /// Have the node that is running in `dir` keep a copy of a folder in `path`, which a
@@ -790,7 +802,7 @@ mod tests {
         // Takes long to read, but no space
         let size = 1 << 38;
         std::fs::File::create(&file).unwrap().set_len(size).unwrap();
-        let share = share_file(dir.path(), file);
+        let share = share_file(dir.path(), file, Access::Everyone);
         let timeout = tokio::time::timeout(Duration::from_millis(200), share);
         assert!(timeout.await.is_err());
         assert!(shared_files(dir.path()).await.unwrap().is_empty());

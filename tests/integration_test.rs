@@ -1,3 +1,4 @@
+use libp2p::PeerId;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -196,6 +197,7 @@ fn files_can_be_shared_and_got() {
     let id = node.wait_for("Local peer id: ");
     node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
+    let other_id = other.wait_for("Local peer id: ");
     other.wait_for("Node started");
     let address = address_of(first);
 
@@ -205,10 +207,26 @@ fn files_can_be_shared_and_got() {
     );
     fs::write(first.join("a.txt"), "hello").unwrap();
     fs::write(first.join("b.txt"), "world").unwrap();
-    let error = run(first, &["share", "c.txt"]).unwrap_err();
+    let error = run(first, &["share", "c.txt", "--public"]).unwrap_err();
     assert!(error.contains("c.txt"), "{error}");
-    let shared = run(first, &["share", "a.txt", "b.txt"]).unwrap();
-    assert!(shared.starts_with("Sharing a.txt (5 B)\n"), "{shared}");
+    // It has to be said who gets the files
+    let error = run(first, &["share", "a.txt"]).unwrap_err();
+    assert!(error.contains("--allow <PEER_ID>|--public"), "{error}");
+    let both = ["share", "a.txt", "--public", "--allow", &id];
+    assert!(run(first, &both).is_err());
+
+    // Only our own node so far, which is nobody else
+    let shared = run(first, &["share", "a.txt", "b.txt", "--allow", &id]).unwrap();
+    let expected = format!("Sharing a.txt (5 B) with {id}\n");
+    assert!(shared.starts_with(&expected), "{shared}");
+    let found = run(second, &["search", "--from", &address]).unwrap();
+    assert_eq!(found.trim(), "No files found");
+    let both = ["--allow", &other_id, "--allow", &id];
+    let mut peers = [id.as_str(), &other_id];
+    peers.sort();
+    let with_both = format!("with {}\n", peers.join(", "));
+    let shared = run(first, &[&["share", "a.txt", "b.txt"][..], &both].concat()).unwrap();
+    assert_eq!(shared.matches(&with_both).count(), 2, "{shared}");
     let line = shared.lines().nth(1).unwrap();
     let (_, file) = line.split_once("cipherstream get ").unwrap();
     let shared = run(first, &["shared"]).unwrap();
@@ -216,6 +234,8 @@ fn files_can_be_shared_and_got() {
         shared.contains(file) && shared.contains("b.txt"),
         "{shared}"
     );
+    let access = format!("shared {with_both}");
+    assert_eq!(shared.matches(&access).count(), 2, "{shared}");
 
     let found = run(second, &["search", "c.txt", "--from", &address]).unwrap();
     assert_eq!(found.trim(), "No files found");
@@ -223,7 +243,11 @@ fn files_can_be_shared_and_got() {
     assert!(found.contains(file) && !found.contains("b.txt"), "{found}");
     let error = run(second, &["get", "a.txt"]).unwrap_err();
     assert!(error.contains("not the ID of a file"), "{error}");
-    let got = run(second, &["get", file, "--share"]).unwrap();
+    // These only make sense together
+    for incomplete in ["--share", "--public"] {
+        assert!(run(second, &["get", file, incomplete]).is_err());
+    }
+    let got = run(second, &[&["get", file, "--share"][..], &both].concat()).unwrap();
     let expected = format!("Received a.txt (5 B), published by {id}\n");
     let path = got.strip_prefix(&expected).unwrap().trim();
     assert_eq!(fs::read_to_string(second.join(path)).unwrap(), "hello");
@@ -232,6 +256,10 @@ fn files_can_be_shared_and_got() {
     assert!(transfers.contains(&publisher), "{transfers}");
     let shared = run(second, &["shared"]).unwrap();
     assert!(shared.contains(&publisher), "{shared}");
+    assert!(shared.contains(&access), "{shared}");
+    run(second, &["share", path, "--public"]).unwrap();
+    let shared = run(second, &["shared"]).unwrap();
+    assert!(shared.contains("shared with everybody"), "{shared}");
 
     // Both a path and an ID will do
     let done = "Stopped sharing a.txt";
@@ -267,7 +295,7 @@ fn folders_can_be_shared_and_synced() {
 
     let folders = run(first, &["folder", "list"]).unwrap();
     assert_eq!(folders.trim(), "No folders are shared or synced");
-    let error = run(first, &["folder", "share", "."]).unwrap_err();
+    let error = run(first, &["folder", "share", ".", "--public"]).unwrap_err();
     assert!(error.contains("which is secret"), "{error}");
     let sub = first.join("my notes").join("sub");
     fs::create_dir_all(&sub).unwrap();
@@ -275,7 +303,21 @@ fn folders_can_be_shared_and_synced() {
     let file = fs::File::create(sub.join("a.txt")).unwrap();
     let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
     file.set_modified(earlier).unwrap();
-    let shared = run(first, &["folder", "share", "my notes"]).unwrap();
+    assert!(run(first, &["folder", "share", "my notes"]).is_err());
+    let other_id = PeerId::random().to_string();
+    let both = ["--allow", &id, "--allow", &other_id];
+    run(
+        first,
+        &[&["folder", "share", "my notes"][..], &both].concat(),
+    )
+    .unwrap();
+    let folders = run(first, &["folder", "list"]).unwrap();
+    assert!(
+        folders.contains(&id) && folders.contains(&other_id),
+        "{folders}"
+    );
+    let shared = run(first, &["folder", "share", "my notes", "--public"]).unwrap();
+    assert!(shared.contains(" as my notes with everybody\n"), "{shared}");
     let sync = format!("cipherstream folder sync {id} \"my notes\" FOLDER");
     assert!(shared.contains(&sync), "{shared}");
     let folders = wait_for_folder(first, " shared\n");

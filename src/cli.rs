@@ -1,5 +1,6 @@
 //! The commands and their options. The comments are what `--help` shows.
 
+use cipherstream::file_transfer::Access;
 use clap::{Args, Parser, Subcommand};
 use libp2p::PeerId;
 use std::path::PathBuf;
@@ -38,12 +39,16 @@ pub enum Commands {
         #[arg(short, long, value_name = "PEER")]
         to: String,
     },
-    /// Share files with everybody: any peer that connects to the running node can
-    /// find and get them, without asking. They stay where they are, and are shared
-    /// until they are changed, removed or unshared.
+    /// Share files with the peers that you choose, or with everybody. They can find
+    /// and get them without asking. The files stay where they are, and are shared
+    /// until they are changed, removed or unshared. To change who can get a file,
+    /// share it again.
     Share {
         #[arg(required = true)]
         files: Vec<PathBuf>,
+
+        #[command(flatten)]
+        access: AccessOptions,
     },
     /// Stop sharing a file
     Unshare {
@@ -64,7 +69,8 @@ pub enum Commands {
         #[arg(short, long, value_name = "PEER")]
         from: Vec<String>,
     },
-    /// Get a file from all peers that share it, at the same time
+    /// Get a file from all peers that share it with you, at the same time
+    #[command(mut_group("AccessOptions", |group| group.required(false).requires("share")))]
     Get {
         /// ID of the file, as listed by "search"
         #[arg(value_name = "ID")]
@@ -74,9 +80,12 @@ pub enum Commands {
         #[arg(short, long, value_name = "PEER")]
         from: Vec<String>,
 
-        /// Then share the file with everybody as well
-        #[arg(long)]
+        /// Then share the file as well, with those that --allow or --public says
+        #[arg(long, requires = "AccessOptions")]
         share: bool,
+
+        #[command(flatten)]
+        access: Option<AccessOptions>,
     },
     /// Share folders, and keep copies of those that others share
     #[command(subcommand)]
@@ -123,9 +132,9 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum FolderCommands {
-    /// Share a folder with everybody: any peer that connects to the running node and
-    /// knows its name can get what is in it, without asking. Hidden files and links
-    /// are left out.
+    /// Share a folder with the peers that you choose, or with everybody. If they know
+    /// its name, they can get what is in it without asking. Hidden files and links are
+    /// left out. To change who can get it, share it again by the same name.
     Share {
         #[arg(value_name = "FOLDER")]
         path: PathBuf,
@@ -133,6 +142,9 @@ pub enum FolderCommands {
         /// What others use to get it [default: name of the folder]
         #[arg(short, long)]
         name: Option<String>,
+
+        #[command(flatten)]
+        access: AccessOptions,
     },
     /// Keep a copy of a folder that a peer shares, which gets all new and changed
     /// files. Nothing is deleted from it, and files that you change stay as they are.
@@ -154,6 +166,28 @@ pub enum FolderCommands {
         #[arg(value_name = "FOLDER")]
         path: PathBuf,
     },
+}
+
+/// There is no default, so that nothing is shared with everybody by accident
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct AccessOptions {
+    /// Allow this peer to find and download it (repeatable)
+    #[arg(long, value_name = "PEER_ID")]
+    allow: Vec<PeerId>,
+
+    /// Share with everybody who connects to the running node
+    #[arg(long)]
+    public: bool,
+}
+
+impl From<AccessOptions> for Access {
+    fn from(options: AccessOptions) -> Self {
+        match options.public {
+            true => Self::Everyone,
+            false => Self::Only(options.allow.into_iter().collect()),
+        }
+    }
 }
 
 #[derive(Args)]

@@ -1,6 +1,7 @@
-//! Sharing files with everybody. Other peers find them with `search`, and then
-//! request them, see `answering`.
+//! Sharing files with some peers, or with everybody. They find them with `search`,
+//! and then request them, see `answering`.
 
+use super::super::access::Access;
 use super::super::files::SourceFile;
 use super::super::index::IndexedFile;
 use super::{Transfers, blocking};
@@ -21,13 +22,18 @@ pub struct OwnFile {
     pub size: u64,
     pub publisher: String,
     pub path: String,
+    pub access: Access,
     /// Otherwise it was changed or removed, so nobody can get it
     pub available: bool,
 }
 
 impl OwnFile {
     pub(super) fn new(file: &IndexedFile) -> Self {
-        let IndexedFile { details, source } = file;
+        let IndexedFile {
+            details,
+            source,
+            access,
+        } = file;
         // The index only has files with one
         let publisher = details.publisher().map(|peer| peer.to_string());
         Self {
@@ -36,16 +42,17 @@ impl OwnFile {
             size: details.size,
             publisher: publisher.unwrap_or_default(),
             path: source.0.path().display().to_string(),
+            access: access.clone(),
             available: source.0.is_current(),
         }
     }
 }
 
 impl Transfers {
-    /// Share a file with everybody who connects to us, until it is changed or
-    /// removed. If this is dropped before it returns, the file is not shared,
-    /// unless that has happened just then.
-    pub async fn share(&self, path: PathBuf) -> DomainResult<OwnFile> {
+    /// Share a file with whoever `access` allows, until it is changed or removed.
+    /// Sharing it again changes who can get it. If this is dropped before it returns,
+    /// nothing has changed, unless that has happened just then.
+    pub async fn share(&self, path: PathBuf, access: Access) -> DomainResult<OwnFile> {
         if path.to_str().is_none() {
             return Err("The path is not valid Unicode".into());
         }
@@ -69,6 +76,7 @@ impl Transfers {
             let file = IndexedFile {
                 details: SharedFile::new(&key, hashes.id(), file_name, hashes.size())?,
                 source: Arc::new((source, hashes)),
+                access,
             };
             let own = OwnFile::new(&file);
             shared.index.add(file, is_waiting)?;

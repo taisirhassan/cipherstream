@@ -4,8 +4,8 @@
 //! the file or does not want it, so the connection stays open until then. In the
 //! meantime the receiver requests the data, in chunks that it can verify.
 //!
-//! A file that is shared can be requested in the same way without an offer, by
-//! anybody. [`DataRequest::Search`] tells which ones there are, and
+//! A file that is shared with a peer can be requested in the same way without an
+//! offer. [`DataRequest::Search`] tells which ones there are, and
 //! [`DataRequest::Folder`] what is in a folder.
 //!
 //! Both the network, which carries these messages, and the file transfers, which

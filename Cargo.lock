@@ -382,6 +382,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "cast"
@@ -2027,6 +2030,7 @@ dependencies = [
  "prost-codec",
  "rand",
  "regex",
+ "serde",
  "sha2",
  "tracing",
  "web-time",
@@ -2067,6 +2071,7 @@ dependencies = [
  "prost",
  "rand",
  "ring",
+ "serde",
  "sha2",
  "thiserror 2.0.24",
  "tracing",
@@ -2092,6 +2097,7 @@ dependencies = [
  "prost",
  "prost-codec",
  "rand",
+ "serde",
  "sha2",
  "smallvec",
  "thiserror 2.0.24",
@@ -2470,6 +2476,7 @@ version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "577c63b00ad74d57e8c9aa870b5fccebf2fd64a308a5aee9f1bb88e4aea19447"
 dependencies = [
+ "serde",
  "unsigned-varint",
 ]
 

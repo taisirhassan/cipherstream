@@ -5,7 +5,7 @@ mod ui;
 
 use cipherstream::{
     AppConfig, DomainResult, LibP2pNetworkService, control,
-    file_transfer::AcceptPolicy,
+    file_transfer::{AcceptPolicy, Access},
     infrastructure::{data_dir::DataDir, network::NetworkEvent},
     node::Node,
     protocol::ContentId,
@@ -55,7 +55,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             }
         }
         Commands::Send { file, to } => send_file(data_dir, &file, to).await?,
-        Commands::Share { files } => share_files(data_dir, files).await?,
+        Commands::Share { files, access } => share_files(data_dir, files, access.into()).await?,
         Commands::Unshare { file } => unshare_file(data_dir, file).await?,
         Commands::Shared => {
             let files = control::shared_files(data_dir).await?;
@@ -65,7 +65,9 @@ async fn run(cli: Cli) -> DomainResult<()> {
             let files = control::search(data_dir, text, from).await?;
             console::print_found(&files);
         }
-        Commands::Get { file, from, share } => get_file(data_dir, file, from, share).await?,
+        Commands::Get {
+            file, from, access, ..
+        } => get_file(data_dir, file, from, access.map(Into::into)).await?,
         Commands::Folder(command) => folder(data_dir, command).await?,
         Commands::Transfers => {
             let transfers = control::transfers(data_dir).await?;
@@ -175,11 +177,12 @@ async fn send_file(data_dir: &Path, file: &Path, peer: String) -> DomainResult<(
     console::report_end(&end?)
 }
 
-async fn share_files(data_dir: &Path, files: Vec<PathBuf>) -> DomainResult<()> {
+async fn share_files(data_dir: &Path, files: Vec<PathBuf>, access: Access) -> DomainResult<()> {
     for file in files {
         let path = std::path::absolute(file)?;
-        let own = control::share_file(data_dir, path).await?;
-        println!("Sharing {} ({})", own.name, format_size(own.size));
+        let own = control::share_file(data_dir, path, access.clone()).await?;
+        let (size, access) = (format_size(own.size), console::describe_access(&own.access));
+        println!("Sharing {} ({size}) with {access}", own.name);
         println!("To get it, use: cipherstream get {}", own.file);
     }
     Ok(())
@@ -201,7 +204,7 @@ async fn get_file(
     data_dir: &Path,
     file: String,
     from: Vec<String>,
-    share: bool,
+    share: Option<Access>,
 ) -> DomainResult<()> {
     let mut progress = Progress::new();
     let report = |transfer: &_| progress.show(transfer);
@@ -214,11 +217,16 @@ async fn get_file(
 async fn folder(data_dir: &Path, command: FolderCommands) -> DomainResult<()> {
     let hint = "To see its state, use: cipherstream folder list";
     match command {
-        FolderCommands::Share { path, name } => {
+        FolderCommands::Share { path, name, access } => {
             let path = std::path::absolute(path)?;
-            let folder = control::share_folder(data_dir, path, name).await?;
+            let access = Access::from(access);
+            let shared_with = console::describe_access(&access);
+            let folder = control::share_folder(data_dir, path, name, access).await?;
             let status = control::status(data_dir).await?;
-            println!("Sharing {} as {}", folder.path, folder.name);
+            println!(
+                "Sharing {} as {} with {shared_with}",
+                folder.path, folder.name
+            );
             println!(
                 "To get a copy, use: cipherstream folder sync {} {:?} FOLDER",
                 status.peer_id, folder.name

@@ -14,13 +14,14 @@ mod synced;
 
 use self::shared::SharedFolder;
 use self::synced::SyncedFolder;
+use super::super::access::Access;
 use super::super::files::Downloads;
 use super::super::folders::{self, Contents, FolderStore, Source, Stored};
 use super::super::index;
 use super::{Shared, Transfers, blocking, open_downloads};
 use crate::core::DomainResult;
 use crate::protocol::{ContentId, DataReply, DataRequest, MAX_COPIED, check_name, printable};
-use libp2p::Multiaddr;
+use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -55,6 +56,8 @@ pub struct Folder {
     pub path: String,
     /// Who shares the folder, if this is a copy
     pub peer: Option<String>,
+    /// Who can get the folder, if we share it
+    pub access: Option<Access>,
     /// How many files are shared, and their size
     pub files: usize,
     pub size: u64,
@@ -74,6 +77,7 @@ impl Folder {
             name: stored.name.clone(),
             path: stored.dir.display().to_string(),
             peer: stored.peer().map(|peer| peer.to_string()),
+            access: stored.access().cloned(),
             files: 0,
             size: 0,
             missing: 0,
@@ -120,6 +124,13 @@ struct Entry {
     task: Option<AbortHandle>,
 }
 
+impl Entry {
+    fn is_shared_with(&self, peer: &PeerId) -> bool {
+        let access = self.stored.access();
+        access.is_some_and(|access| access.allows(peer))
+    }
+}
+
 impl Drop for Entry {
     fn drop(&mut self) {
         if let Some(task) = &self.task {
@@ -150,16 +161,38 @@ impl Folders {
         entries.list.clear();
     }
 
-    /// Files with these contents in the folders that we share
-    pub(super) fn sources(&self, file: ContentId) -> Vec<Arc<Source>> {
+    /// Files with these contents in the folders that we share with a peer
+    pub(super) fn sources(&self, file: ContentId, peer: &PeerId) -> Vec<Arc<Source>> {
         let entries = self.entries();
-        let sources = entries.list.iter().filter_map(|e| e.sources.get(&file));
+        let shared = entries.list.iter().filter(|e| e.is_shared_with(peer));
+        let sources = shared.filter_map(|entry| entry.sources.get(&file));
         sources.cloned().collect()
     }
 
-    pub(super) fn answer(&self, name: &str) -> DataReply {
+    /// If we share this folder by the same name already, end that, so that it can be
+    /// shared with others. What we know about its files is kept, as it takes long to
+    /// read them.
+    fn take_over(&self, mut stored: Stored) -> Stored {
+        let mut entries = self.entries();
+        let is_same = |entry: &Entry| {
+            !entry.stored.is_copy()
+                && entry.stored.dir == stored.dir
+                && entry.stored.name == stored.name
+        };
+        if let Contents::Shared { files, .. } = &mut stored.contents
+            && let Some(index) = entries.list.iter().position(is_same)
+            && let Contents::Shared { files: known, .. } =
+                &entries.list.remove(index).stored.contents
+        {
+            *files = known.clone();
+        }
+        stored
+    }
+
+    /// Tell a peer where to find the list of a folder
+    pub(super) fn answer(&self, name: &str, peer: &PeerId) -> DataReply {
         let entries = self.entries();
-        let mut shared = entries.list.iter().filter(|e| !e.stored.is_copy());
+        let mut shared = entries.list.iter().filter(|e| e.is_shared_with(peer));
         match shared.find(|entry| entry.folder.name == name) {
             None => DataReply::NotOffered,
             Some(entry) => match entry.listing {
@@ -171,9 +204,15 @@ impl Folders {
 }
 
 impl Transfers {
-    /// Share what is in a folder with everybody who connects to us and knows its
-    /// name, which is that of the directory unless another one is given
-    pub async fn share_folder(&self, path: PathBuf, name: Option<String>) -> DomainResult<Folder> {
+    /// Share what is in a folder with whoever `access` allows and knows its name, which
+    /// is that of the directory unless another one is given. Sharing it again by the
+    /// same name changes who can get it.
+    pub async fn share_folder(
+        &self,
+        path: PathBuf,
+        name: Option<String>,
+        access: Access,
+    ) -> DomainResult<Folder> {
         let shown = printable(&path.to_string_lossy());
         let failed = |e: io::Error| format!("Cannot share {shown}: {e}");
         let data_dir = self.shared.data_dir.clone();
@@ -182,11 +221,13 @@ impl Transfers {
         let name = name.or_else(|| Some(dir.file_name()?.to_str()?.to_string()));
         let name = name.ok_or("This folder needs a name to be shared by")?;
         check_name(&name).map_err(|e| failed(io::Error::other(e)))?;
-        let contents = Contents::Shared(Arc::default());
         let stored = Stored {
             name,
             dir,
-            contents,
+            contents: Contents::Shared {
+                files: Arc::default(),
+                access,
+            },
         };
         self.shared.add_folder(stored).await
     }
@@ -210,7 +251,8 @@ impl Transfers {
             // It may still have to be read
             DataReply::Folder { .. } | DataReply::Refused(_) => {}
             DataReply::NotOffered => {
-                return Err(format!("The peer does not share a folder named {name}").into());
+                let error = format!("The peer does not share a folder named {name} with us");
+                return Err(error.into());
             }
             _ => return Err("The peer sent a wrong reply".into()),
         }
@@ -293,8 +335,10 @@ impl Shared {
 
     async fn add_folder(self: &Arc<Self>, stored: Stored) -> DomainResult<Folder> {
         let changing = self.folders.changing.clone().lock_owned().await;
+        let stored = self.folders.take_over(stored);
         let handle = self.insert_folder(&stored)?;
-        // Undoes that if this fails or is dropped before the end
+        // Undoes that if this fails or is dropped before the end. Then nobody gets a
+        // folder that was shared with others before, rather than those who should not.
         let mut added = Added(Some((handle.clone(), stored.clone(), changing)));
 
         let downloads = match stored.is_copy() {
@@ -365,8 +409,8 @@ impl Shared {
             contents,
         } = stored;
         let task = match contents {
-            Contents::Shared(files) => {
-                tokio::spawn(SharedFolder::new(handle, name, dir, files).run())
+            Contents::Shared { files, access } => {
+                tokio::spawn(SharedFolder::new(handle, name, dir, files, access).run())
             }
             Contents::Copy {
                 addr,

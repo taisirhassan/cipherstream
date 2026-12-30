@@ -1,5 +1,9 @@
 //! Hands out what other peers request: what we have offered to them, and what we
-//! share with everybody.
+//! share with them.
+//!
+//! Each request is checked on its own, so whoever may not get something any more does
+//! not get the rest of it either. To a peer that is not allowed, it looks as if we did
+//! not have it.
 
 use super::super::files::{ChunkHashes, SourceFile};
 use super::{Shared, blocking};
@@ -17,10 +21,10 @@ impl Shared {
             }
             DataRequest::Search(query) => {
                 let index = self.index.clone();
-                let search = blocking(move || Ok(index.search(&query)));
+                let search = blocking(move || Ok(index.search(&query, &peer)));
                 DataReply::Files(search.await.unwrap_or_default())
             }
-            DataRequest::Folder(name) => self.folders.answer(&name),
+            DataRequest::Folder(name) => self.folders.answer(&name, &peer),
             DataRequest::Hashes { file, page } => match self.source(peer, file, None).await {
                 None => DataReply::NotOffered,
                 Some(source) => source
@@ -47,7 +51,7 @@ impl Shared {
     }
 
     /// Find a file that a peer requests from us. Whether we have one is nobody's
-    /// business unless it is offered or shared.
+    /// business unless it is offered to them or shared with them.
     async fn source(
         &self,
         peer: PeerId,
@@ -57,8 +61,10 @@ impl Shared {
         if let Some(offered) = self.offered_source(peer, file, received) {
             return Some(offered);
         }
-        let mut sources = self.folders.sources(file);
-        sources.extend(self.index.get(file).map(|file| file.source.clone()));
+        let mut sources = self.folders.sources(file, &peer);
+        let indexed = self.index.get(file);
+        let indexed = indexed.filter(|file| file.access.allows(&peer));
+        sources.extend(indexed.map(|file| file.source.clone()));
         if sources.is_empty() {
             return None;
         }
