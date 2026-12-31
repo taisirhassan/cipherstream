@@ -1,11 +1,13 @@
-//! The files that this node shares with everybody.
+//! The files that this node shares.
 //!
 //! Each one is kept in a file of its own in the data directory, together with its
 //! hashes. So nothing has to be read again when the node is restarted.
 
 use super::files::{ChunkHashes, SourceFile, create_private_dir};
+use crate::core::Access;
 use crate::infrastructure::data_dir::DataDir;
 use crate::protocol::{ContentId, MAX_RESULTS, Query, SharedFile};
+use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -20,6 +22,7 @@ pub const DIR_NAME: &str = "shared";
 pub struct IndexedFile {
     pub details: SharedFile,
     pub source: Arc<(SourceFile, ChunkHashes)>,
+    pub access: Access,
 }
 
 /// All of this can block
@@ -62,8 +65,8 @@ impl Index {
     }
 
     /// Share a file from now on, even after a restart. This replaces files with the
-    /// same contents, and what was at the same path before. So this has to be the
-    /// canonical path. Fails if the file has changed since it was hashed, or if
+    /// same contents, and what was at the same path before, along with who could get
+    /// that. So this has to be the canonical path. Fails if the file has changed since it was hashed, or if
     /// `is_wanted` says at the last moment that nobody wants this any more.
     pub fn add(&self, file: IndexedFile, is_wanted: impl FnOnce() -> bool) -> io::Result<()> {
         let contents = postcard::to_allocvec(&file).map_err(io::Error::other)?;
@@ -122,15 +125,15 @@ impl Index {
         files
     }
 
-    /// The files that somebody searches for and can get
-    pub fn search(&self, query: &Query) -> Vec<SharedFile> {
+    /// The files that a peer searches for and can get
+    pub fn search(&self, query: &Query, peer: &PeerId) -> Vec<SharedFile> {
         let candidates = match query {
             Query::File(id) => self.get(*id).into_iter().collect(),
             Query::Name(_) => self.list(),
         };
-        let found = candidates
-            .into_iter()
-            .filter(|file| file.details.matches(query) && file.source.0.is_current());
+        let found = candidates.into_iter().filter(|file| {
+            file.access.allows(peer) && file.details.matches(query) && file.source.0.is_current()
+        });
         found
             .take(MAX_RESULTS)
             .map(|file| file.details.clone())
@@ -168,7 +171,13 @@ mod tests {
         IndexedFile {
             details: SharedFile::new(key, hashes.id(), name, hashes.size()).unwrap(),
             source: Arc::new((source, hashes)),
+            access: Access::Everyone,
         }
+    }
+
+    /// What somebody finds who has no permission of their own
+    fn search(index: &Index, query: Query) -> Vec<SharedFile> {
+        index.search(&query, &PeerId::random())
     }
 
     fn names(files: Vec<SharedFile>) -> Vec<String> {
@@ -217,7 +226,7 @@ mod tests {
         let cancelled = dir.path().join("cancelled");
         fs::write(&cancelled, "cancelled").unwrap();
         assert!(index.add(indexed(&key, cancelled), || false).is_err());
-        let removed = index.search(&Query::Name("gone".into())).remove(0).file;
+        let removed = search(&index, Query::Name("gone".into())).remove(0).file;
         let remove = || index.remove(|file| file.details.file == removed);
         assert_eq!(remove().unwrap().unwrap().details.name, "gone.txt");
         assert!(remove().unwrap().is_none());
@@ -232,7 +241,7 @@ mod tests {
         assert_eq!(index.list().len(), 2);
         fs::rename(&earlier, &path).unwrap();
         assert_eq!(
-            names(index.search(&Query::Name(String::new()))),
+            names(search(&index, Query::Name(String::new()))),
             ["Report.pdf"]
         );
         index.add(indexed(&key, path), || true).unwrap();
@@ -243,19 +252,19 @@ mod tests {
 
         let index = open();
         assert_eq!(index.list().len(), 2);
-        let all = index.search(&Query::Name(String::new()));
+        let all = search(&index, Query::Name(String::new()));
         assert_eq!(names(all), ["Report.pdf", "photo.jpg"]);
-        let found = index.search(&Query::Name("rePORT".into()));
+        let found = search(&index, Query::Name("rePORT".into()));
         let id = found[0].file;
         assert_eq!(names(found), ["Report.pdf"]);
-        assert_eq!(names(index.search(&Query::File(id))), ["Report.pdf"]);
+        assert_eq!(names(search(&index, Query::File(id))), ["Report.pdf"]);
         let (source, hashes) = &*index.get(id).unwrap().source;
         let chunk = source.read_chunk(hashes, 0).unwrap();
         assert_eq!(chunk.unwrap(), b"Report.pdf");
 
         // Nobody can get this one any more, but our user should know about it
         fs::write(dir.path().join("Report.pdf"), "changed").unwrap();
-        assert!(index.search(&Query::File(id)).is_empty());
+        assert!(search(&index, Query::File(id)).is_empty());
         assert_eq!(index.list().len(), 2);
 
         // A damaged one does not affect the other
@@ -263,5 +272,26 @@ mod tests {
         drop(index);
         let index = open();
         assert_eq!(index.list().len(), 1);
+    }
+
+    #[test]
+    fn files_that_others_may_not_get_do_not_count_as_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(DataDir::open(dir.path()).unwrap().into()).unwrap();
+        let key = Keypair::generate_ed25519();
+        let friend = PeerId::random();
+        for i in 0..=MAX_RESULTS {
+            let path = dir.path().join(format!("{i:03}"));
+            fs::write(&path, i.to_string()).unwrap();
+            let mut file = indexed(&key, path);
+            if i < MAX_RESULTS {
+                file.access = Access::Only([friend].into());
+            }
+            index.add(file, || true).unwrap();
+        }
+        let all = || Query::Name(String::new());
+        assert_eq!(index.search(&all(), &friend).len(), MAX_RESULTS);
+        // Those come first, but must not take up the place of what everybody can get
+        assert_eq!(names(search(&index, all())), [MAX_RESULTS.to_string()]);
     }
 }

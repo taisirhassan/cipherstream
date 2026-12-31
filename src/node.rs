@@ -62,7 +62,7 @@ mod tests {
             download_directory: dir.path().join("downloads"),
             ..AppConfig::default()
         };
-        config.network.bootstrap_peers.clear();
+        config.network.stay_local();
         config.network.local_discovery = false;
         let data_dir = DataDir::open(dir.path()).unwrap();
         let node = Node::start(Arc::new(config), data_dir, Default::default())

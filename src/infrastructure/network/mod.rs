@@ -5,16 +5,18 @@
 
 mod addresses;
 mod behaviour;
+mod relay;
 mod swarm;
 
 pub use self::addresses::parse_peer;
-pub(crate) use self::addresses::peer_id_of;
+pub(crate) use self::addresses::{is_relay_address, peer_id_of};
 use self::behaviour::build_swarm;
+pub use self::relay::Relay;
 use self::swarm::{NetworkCommand, Outcome, Reply, SwarmTask};
 use crate::core::DomainResult;
 use crate::infrastructure::{config::AppConfig, data_dir::DataDir};
 use crate::protocol::{DataReply, DataRequest, Offer, OfferReply};
-use libp2p::{Multiaddr, PeerId, identity, multiaddr::Protocol, request_response::ResponseChannel};
+use libp2p::{Multiaddr, PeerId, identity, request_response::ResponseChannel};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -68,6 +70,8 @@ pub struct PeerStatus {
     /// us, that does not tell.
     pub addresses: Vec<String>,
     pub connected: bool,
+    /// Whether it is only connected through a relay, which can be slow
+    pub relayed: bool,
     /// Found on the local network
     pub local: bool,
     /// Runs CipherStream, as opposed to other software on the public DHT. Only
@@ -117,7 +121,8 @@ impl LibP2pNetworkService {
         let (event_tx, event_rx) = broadcast::channel(EVENT_BUFFER);
         let (request_tx, request_rx) = mpsc::channel(REQUEST_BUFFER);
 
-        let task = SwarmTask::new(swarm, event_tx, request_tx, data_dir);
+        let relays = config.network.relays.clone();
+        let task = SwarmTask::new(swarm, relays, event_tx, request_tx, data_dir);
         tokio::spawn(task.run(command_rx));
 
         Ok(Self {
@@ -144,7 +149,7 @@ impl LibP2pNetworkService {
     /// Connect to a peer, returning once the connection is open.
     ///
     /// An address of only `/p2p/<peer ID>` connects to a peer found on the local
-    /// network, or looks up its address in the DHT.
+    /// network or behind one of our relays, or looks up its address in the DHT.
     pub async fn connect_to_peer(&self, addr: Multiaddr) -> DomainResult<PeerId> {
         self.run(|reply| NetworkCommand::Connect(addr, reply)).await
     }
@@ -221,10 +226,7 @@ impl LibP2pNetworkService {
         let addresses = self.run(NetworkCommand::ListAddresses).await?;
         Ok(NodeStatus {
             peer_id: self.local_peer_id.to_string(),
-            addresses: addresses
-                .into_iter()
-                .map(|addr| addr.with(Protocol::P2p(self.local_peer_id)).to_string())
-                .collect(),
+            addresses: addresses.iter().map(ToString::to_string).collect(),
         })
     }
 
@@ -296,15 +298,24 @@ mod tests {
     use super::behaviour::MAX_DATA_STREAMS;
     use super::swarm::MAX_ANSWERS;
     use super::*;
+    use crate::infrastructure::config::NetworkConfig;
     use crate::protocol::{ContentId, Query};
     use futures::stream::{FuturesUnordered, StreamExt};
+    use libp2p::multiaddr::Protocol;
     use std::collections::HashMap;
 
     /// A node that does not look for others, such as those of other tests
     async fn offline_node() -> LibP2pNetworkService {
+        offline_node_with(|_| {}).await
+    }
+
+    pub(super) async fn offline_node_with(
+        configure: impl FnOnce(&mut NetworkConfig),
+    ) -> LibP2pNetworkService {
         let mut config = AppConfig::default();
-        config.network.bootstrap_peers.clear();
+        config.network.stay_local();
         config.network.local_discovery = false;
+        configure(&mut config.network);
         LibP2pNetworkService::new(Arc::new(config)).await.unwrap()
     }
 
@@ -318,7 +329,7 @@ mod tests {
         format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()
     }
 
-    async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    pub(super) async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(20), async {
             while !done().await {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -332,8 +343,17 @@ mod tests {
     async fn listening_on_a_port_in_use_is_an_error() {
         let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = taken.local_addr().unwrap().port();
-        let error = offline_node().await.start(port).await.unwrap_err();
+        let node = offline_node().await;
+        let error = node.start(port).await.unwrap_err();
         assert!(error.to_string().contains("in use"), "{error}");
+
+        // It must not listen on one of the two and then be in its own way
+        drop(taken);
+        let taken = std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let error = node.start(port).await.unwrap_err();
+        assert!(error.to_string().contains("in use"), "{error}");
+        drop(taken);
+        node.start(port).await.unwrap();
     }
 
     #[tokio::test]

@@ -4,14 +4,17 @@ mod logging;
 mod ui;
 
 use cipherstream::{
-    AppConfig, DomainResult, LibP2pNetworkService, control,
+    Access, AppConfig, DomainResult, LibP2pNetworkService, control,
     file_transfer::AcceptPolicy,
-    infrastructure::{data_dir::DataDir, network::NetworkEvent},
+    infrastructure::{
+        data_dir::DataDir,
+        network::{NetworkEvent, Relay},
+    },
     node::Node,
     protocol::ContentId,
 };
 use clap::Parser;
-use cli::{Cli, Commands, FolderCommands, StartOptions};
+use cli::{Cli, Commands, FolderCommands, RelayOptions, StartOptions};
 use console::{Progress, format_size};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,7 +39,10 @@ async fn run(cli: Cli) -> DomainResult<()> {
         .unwrap_or_else(|| AppConfig::default().data_directory);
     let data_dir = data_dir.as_path();
 
-    if !matches!(cli.command, Commands::Start(_) | Commands::Ui) {
+    if !matches!(
+        cli.command,
+        Commands::Start(_) | Commands::Relay(_) | Commands::Ui
+    ) {
         logging::init_for_command(cli.quiet);
     }
 
@@ -55,7 +61,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             }
         }
         Commands::Send { file, to } => send_file(data_dir, &file, to).await?,
-        Commands::Share { files } => share_files(data_dir, files).await?,
+        Commands::Share { files, access } => share_files(data_dir, files, access.into()).await?,
         Commands::Unshare { file } => unshare_file(data_dir, file).await?,
         Commands::Shared => {
             let files = control::shared_files(data_dir).await?;
@@ -65,7 +71,9 @@ async fn run(cli: Cli) -> DomainResult<()> {
             let files = control::search(data_dir, text, from).await?;
             console::print_found(&files);
         }
-        Commands::Get { file, from, share } => get_file(data_dir, file, from, share).await?,
+        Commands::Get {
+            file, from, access, ..
+        } => get_file(data_dir, file, from, access.map(Into::into)).await?,
         Commands::Folder(command) => folder(data_dir, command).await?,
         Commands::Transfers => {
             let transfers = control::transfers(data_dir).await?;
@@ -91,6 +99,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             let peers = control::peers(data_dir).await?;
             console::print_peers(&peers, all);
         }
+        Commands::Relay(options) => relay(data_dir, options, cli.quiet).await?,
         Commands::Discover {
             duration_secs,
             port,
@@ -110,23 +119,22 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
     let dir = DataDir::open(data_dir)?;
     // This guard needs to stay in scope, otherwise logs stop writing.
     let _guard = logging::init_for_node(&data_dir.join("logs"), quiet, !interactive)?;
-    let port = options.port;
-    info!("Starting node on port {}...", port);
+    info!("Starting node...");
 
-    // Create application configuration
     let download_dir = options
         .download_dir
         .unwrap_or_else(|| data_dir.join("downloads"));
     let mut config = AppConfig {
-        default_port: port,
+        default_port: options.port,
         data_directory: data_dir.into(),
         // Commands that run in other directories show where files are
         download_directory: std::path::absolute(download_dir)?,
         ..AppConfig::default()
     };
     if options.local_only {
-        config.network.bootstrap_peers.clear();
+        config.network.stay_local();
     }
+    config.network.relays = options.relay;
 
     config.validate()?;
     config.ensure_directories()?;
@@ -139,7 +147,8 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
     };
     let ask = policy.ask && !interactive;
     let node = Node::start(Arc::new(config), dir, policy).await?;
-    info!("Node started on port {}", port);
+    // The addresses are logged separately, as the port can be chosen by the system
+    info!("Node started");
 
     // Returning, rather than being killed, flushes the log file
     tokio::select! {
@@ -147,6 +156,23 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
         result = terminated() => result?,
         () = console::ask_about_files(node.transfers()), if ask => {}
         result = ui::run(data_dir, true), if interactive => result?,
+    }
+    info!("Shutting down");
+    Ok(())
+}
+
+/// Run a relay until the user ends it
+async fn relay(data_dir: &Path, options: RelayOptions, quiet: bool) -> DomainResult<()> {
+    let dir = DataDir::open(data_dir)?;
+    let _guard = logging::init_for_node(&data_dir.join("logs"), quiet, true)?;
+    let access = Access::from(options.users);
+    let relay = Relay::new(options.port, &access, dir)?;
+    info!("Can be used by {}", console::describe_access(&access));
+
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        result = terminated() => result?,
+        () = relay.run() => {}
     }
     info!("Shutting down");
     Ok(())
@@ -176,11 +202,12 @@ async fn send_file(data_dir: &Path, file: &Path, peer: String) -> DomainResult<(
     console::report_end(&end?)
 }
 
-async fn share_files(data_dir: &Path, files: Vec<PathBuf>) -> DomainResult<()> {
+async fn share_files(data_dir: &Path, files: Vec<PathBuf>, access: Access) -> DomainResult<()> {
     for file in files {
         let path = std::path::absolute(file)?;
-        let own = control::share_file(data_dir, path).await?;
-        println!("Sharing {} ({})", own.name, format_size(own.size));
+        let own = control::share_file(data_dir, path, access.clone()).await?;
+        let (size, access) = (format_size(own.size), console::describe_access(&own.access));
+        println!("Sharing {} ({size}) with {access}", own.name);
         println!("To get it, use: cipherstream get {}", own.file);
     }
     Ok(())
@@ -202,7 +229,7 @@ async fn get_file(
     data_dir: &Path,
     file: String,
     from: Vec<String>,
-    share: bool,
+    share: Option<Access>,
 ) -> DomainResult<()> {
     let mut progress = Progress::new();
     let report = |transfer: &_| progress.show(transfer);
@@ -215,11 +242,16 @@ async fn get_file(
 async fn folder(data_dir: &Path, command: FolderCommands) -> DomainResult<()> {
     let hint = "To see its state, use: cipherstream folder list";
     match command {
-        FolderCommands::Share { path, name } => {
+        FolderCommands::Share { path, name, access } => {
             let path = std::path::absolute(path)?;
-            let folder = control::share_folder(data_dir, path, name).await?;
+            let access = Access::from(access);
+            let shared_with = console::describe_access(&access);
+            let folder = control::share_folder(data_dir, path, name, access).await?;
             let status = control::status(data_dir).await?;
-            println!("Sharing {} as {}", folder.path, folder.name);
+            println!(
+                "Sharing {} as {} with {shared_with}",
+                folder.path, folder.name
+            );
             println!(
                 "To get a copy, use: cipherstream folder sync {} {:?} FOLDER",
                 status.peer_id, folder.name
@@ -249,13 +281,15 @@ async fn folder(data_dir: &Path, command: FolderCommands) -> DomainResult<()> {
 
 /// Look for peers with a network of its own, so this needs no running node
 async fn discover(duration_secs: u64, port: u16) -> DomainResult<()> {
-    info!("Discovering peers for {duration_secs} seconds on port {port}...");
+    info!("Discovering peers for {duration_secs} seconds...");
 
     // Minimal ephemeral setup to leverage the network service
-    let config = AppConfig {
+    let mut config = AppConfig {
         default_port: port,
         ..AppConfig::default()
     };
+    // It is not worth it for a few seconds
+    config.network.port_mapping = false;
     let network_service = LibP2pNetworkService::new(Arc::new(config))
         .await
         .map_err(|e| format!("Failed to create network service: {}", e))?;

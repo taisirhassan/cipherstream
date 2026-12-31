@@ -2,6 +2,7 @@
 
 use super::super::files::{SourceFile, create_private_dir};
 use super::{Coming, Copies, Files, Source, cancelled};
+use crate::core::Access;
 use crate::infrastructure::data_dir::DataDir;
 use crate::infrastructure::network::peer_id_of;
 use libp2p::{Multiaddr, PeerId};
@@ -27,7 +28,7 @@ pub struct Stored {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Contents {
     /// We share it
-    Shared(Arc<Files>),
+    Shared { files: Arc<Files>, access: Access },
     /// It is a copy of what a peer shares
     Copy {
         /// Where the peer can be found, including its ID
@@ -47,8 +48,17 @@ impl Stored {
     /// Who shares the folder, if this is a copy
     pub fn peer(&self) -> Option<PeerId> {
         match &self.contents {
-            Contents::Shared(_) => None,
+            Contents::Shared { .. } => None,
             Contents::Copy { addr, .. } => peer_id_of(addr),
+        }
+    }
+
+    /// Who can get the folder, if we share it. Nobody can get it from us if it is a
+    /// copy.
+    pub fn access(&self) -> Option<&Access> {
+        match &self.contents {
+            Contents::Shared { access, .. } => Some(access),
+            Contents::Copy { .. } => None,
         }
     }
 
@@ -172,7 +182,11 @@ mod tests {
             dir: folder.path().into(),
             contents,
         };
-        let shared = stored(Contents::Shared(Arc::new(files.clone())));
+        let friends = Access::Only([PeerId::random(), PeerId::random()].into());
+        let shared = stored(Contents::Shared {
+            files: Arc::new(files.clone()),
+            access: friends.clone(),
+        });
         let peer = PeerId::random();
         let addr = Multiaddr::from(std::net::Ipv4Addr::LOCALHOST);
         let copy = stored(Contents::Copy {
@@ -196,8 +210,9 @@ mod tests {
         assert_eq!(folders.len(), 2);
         for stored in folders {
             assert_eq!(stored.peer(), stored.is_copy().then_some(peer));
-            if let Contents::Shared(found) = stored.contents {
-                assert!(!scan_all(folder.path(), &found).changed);
+            if let Contents::Shared { files, access } = stored.contents {
+                assert!(!scan_all(folder.path(), &files).changed);
+                assert_eq!(access, friends);
             }
         }
         // What is saved too late does not come back

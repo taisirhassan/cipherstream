@@ -1,13 +1,16 @@
 //! Transfers files between real nodes in this process.
 
 use cipherstream::{
-    AppConfig, LibP2pNetworkService,
+    Access, AppConfig, DomainResult, LibP2pNetworkService,
     file_transfer::{
-        AcceptPolicy, Direction, Folder, FolderState, FoundFile, Transfer, TransferState,
+        AcceptPolicy, Direction, Folder, FolderState, FoundFile, OwnFile, Transfer, TransferState,
         Transfers,
         files::{ChunkHashes, SourceFile},
     },
-    infrastructure::{data_dir::DataDir, network::IncomingRequest},
+    infrastructure::{
+        data_dir::DataDir,
+        network::{IncomingRequest, Relay},
+    },
     node::Node,
     protocol::{
         CHUNK_SIZE, ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferReply, Query,
@@ -51,7 +54,7 @@ fn config(dir: &Path, port: u16) -> Arc<AppConfig> {
         download_directory: dir.join("downloads"),
         ..AppConfig::default()
     };
-    config.network.bootstrap_peers.clear();
+    config.network.stay_local();
     config.network.local_discovery = false;
     Arc::new(config)
 }
@@ -112,6 +115,11 @@ impl Peer {
         self.node.network().local_peer_id().to_string()
     }
 
+    /// Share a file with everybody
+    async fn share(&self, path: PathBuf) -> DomainResult<OwnFile> {
+        self.transfers().share(path, Access::Everyone).await
+    }
+
     async fn search(&self, name: &str, from: &[&Peer]) -> Vec<FoundFile> {
         let from: Vec<_> = from.iter().map(|peer| peer.addr.clone()).collect();
         let found = self.transfers().search(Query::Name(name.into()), &from);
@@ -122,7 +130,7 @@ impl Peer {
     async fn get(&self, file: &str, from: &[&Peer]) -> Result<u64, String> {
         let from = from.iter().map(|peer| peer.addr.clone()).collect();
         let file = ContentId::from_hex(file).unwrap();
-        let id = self.transfers().get_shared(file, from, false).await;
+        let id = self.transfers().get_shared(file, from, None).await;
         id.map_err(|e| e.to_string())
     }
 
@@ -195,7 +203,8 @@ async fn address(network: &LibP2pNetworkService) -> Multiaddr {
     let address = async {
         loop {
             // Becomes known shortly after the node has started
-            if let Some(addr) = network.status().await.unwrap().addresses.first() {
+            let addresses = network.status().await.unwrap().addresses;
+            if let Some(addr) = addresses.iter().find(|addr| addr.contains("/tcp/")) {
                 return addr.parse().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -243,6 +252,63 @@ async fn files_arrive_as_they_were_sent() {
     let downloads = receiver.downloads();
     assert_eq!(downloads.len(), sizes.len(), "{downloads:?}");
     assert!(downloads.iter().all(|name| !name.starts_with('.')));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_can_be_sent_through_a_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = DataDir::open(dir.path()).unwrap();
+    let id = data_dir.identity().unwrap().public().to_peer_id();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let relay = Relay::new(port, &Access::Everyone, data_dir).unwrap();
+    let _relay = tokio::spawn(relay.run());
+    let relay: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{id}")
+        .parse()
+        .unwrap();
+
+    let peer = async |policy| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Arc::unwrap_or_clone(config(dir.path(), 0));
+        config.network.relays = vec![relay.clone()];
+        // This leaves no room for a direct connection
+        config.network.max_connections = 2;
+        let data_dir = DataDir::open(dir.path()).unwrap();
+        let node = Node::start(Arc::new(config), data_dir, policy)
+            .await
+            .unwrap();
+        let id = node.network().local_peer_id();
+        let addr = relay
+            .clone()
+            .with(Protocol::P2pCircuit)
+            .with(Protocol::P2p(id));
+        Peer { node, addr, dir }
+    };
+    let (sender, receiver) = (peer(ask()).await, peer(everyone()).await);
+    let contents = contents(20 * CHUNK_SIZE + 1);
+    let file = sender.file("a.bin", &contents);
+    // The receiver may not have reached the relay yet
+    let send = async || {
+        let send = sender.transfers().send(file.clone(), receiver.addr.clone());
+        send.await.ok()
+    };
+    let id = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match send().await {
+                Some(id) => return id,
+                None => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    });
+    let sent = sender.end_of(id.await.unwrap()).await;
+    assert_eq!(sent.state, TransferState::Done);
+    let received = receiver.offered(1).await;
+    assert!(fs::read(received.path.unwrap()).unwrap() == contents);
+    let peers = sender.node.network().peers().await.unwrap();
+    let mut peers = peers.iter().filter(|peer| peer.id == receiver.id());
+    assert!(peers.next().unwrap().relayed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -638,7 +704,7 @@ async fn shared_files_can_be_found_and_got_without_asking() {
     let (sharer, other) = (Peer::start(nobody()).await, Peer::start(nobody()).await);
     let contents = contents(3 * CHUNK_SIZE + 1);
     let path = sharer.file("Holiday Ünï.bin", &contents);
-    let own = sharer.transfers().share(path.clone()).await.unwrap();
+    let own = sharer.share(path.clone()).await.unwrap();
     let hidden = sharer.file("secret.txt", b"secret");
     let own_id = sharer.id();
     assert_eq!((&own.publisher, own.size), (&own_id, contents.len() as u64));
@@ -690,9 +756,9 @@ async fn a_file_is_shared_once_whatever_its_path_looks_like() {
     let detour = directory.join("other").join("..").join("notes.txt");
     let transfers = sharer.transfers();
 
-    transfers.share(path.clone()).await.unwrap();
+    sharer.share(path.clone()).await.unwrap();
     fs::write(&path, b"new contents").unwrap();
-    let new = transfers.share(detour.clone()).await.unwrap();
+    let new = sharer.share(detour.clone()).await.unwrap();
     assert_eq!(transfers.shared().await.unwrap(), slice::from_ref(&new));
 
     // Even if it is gone
@@ -706,8 +772,8 @@ async fn a_file_is_shared_once_whatever_its_path_looks_like() {
     {
         let other = sharer.file("other.txt", b"other");
         fs::write(&path, b"notes").unwrap();
-        let notes = transfers.share(path).await.unwrap();
-        let other = transfers.share(other).await.unwrap();
+        let notes = sharer.share(path).await.unwrap();
+        let other = sharer.share(other).await.unwrap();
         fs::remove_file(&notes.path).unwrap();
         std::os::unix::fs::symlink(&other.path, &notes.path).unwrap();
         let removed = transfers.unshare(&detour.display().to_string()).await;
@@ -743,8 +809,14 @@ impl Peer {
         fs::read_to_string(self.folder().join(path)).unwrap()
     }
 
+    /// Share the folder with everybody
     async fn share_folder(&self) {
-        let shared = self.transfers().share_folder(self.folder(), None).await;
+        self.share_folder_with(Access::Everyone).await;
+    }
+
+    async fn share_folder_with(&self, access: Access) {
+        let path = self.folder();
+        let shared = self.transfers().share_folder(path, None, access).await;
         assert_eq!(shared.unwrap().name, "folder");
     }
 
@@ -847,6 +919,83 @@ async fn a_copy_of_a_folder_follows_it() {
         assert_eq!(peer.contents_of("a.txt"), "hello again");
     }
     assert!(other.sync_with(&sharer).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_those_who_are_allowed_get_what_is_shared() {
+    let mut sharer = Peer::start(ask()).await;
+    let (first, second) = (Peer::start(ask()).await, Peer::start(ask()).await);
+    let only = |peer: &Peer| Access::Only([peer.node.network().local_peer_id()].into());
+    let path = sharer.file("secret.txt", b"secret file");
+    sharer.put("a.txt", b"secret in a folder");
+    let (_, in_folder) = identify(b"secret in a folder");
+
+    // Whatever a peer asks for, and however, this is all that it gets to know
+    let assert_only = async |sharer: &Peer, own: &OwnFile, allowed: &Peer, other: &Peer| {
+        assert_eq!(allowed.search("secret", &[sharer]).await.len(), 1);
+        assert!(other.search("", &[sharer]).await.is_empty());
+        assert!(other.get(&own.file, &[sharer]).await.is_err());
+        let listing = async |peer: &Peer| {
+            let to = sharer.node.network().local_peer_id();
+            let request = DataRequest::Folder("folder".into());
+            peer.node.network().request_data(to, request).await.unwrap()
+        };
+        let DataReply::Folder { listing: id, .. } = listing(allowed).await else {
+            panic!("the folder is not shared");
+        };
+        assert_eq!(listing(other).await, DataReply::NotOffered);
+        for file in [ContentId::from_hex(&own.file).unwrap(), in_folder, id] {
+            let hashes = DataRequest::Hashes { file, page: 0 };
+            let (index, received) = (0, 0);
+            let chunk = DataRequest::Chunk {
+                file,
+                index,
+                received,
+            };
+            for request in [hashes, chunk] {
+                let to = sharer.node.network().local_peer_id();
+                let ask = async |peer: &Peer| {
+                    let network = peer.node.network();
+                    network.request_data(to, request.clone()).await.unwrap()
+                };
+                assert!(matches!(ask(allowed).await, DataReply::Data(_)));
+                assert_eq!(ask(other).await, DataReply::NotOffered);
+            }
+        }
+    };
+
+    for (allowed, other) in [(&first, &second), (&second, &first)] {
+        // The second time this takes it away from the first one
+        let share = sharer.transfers().share(path.clone(), only(allowed));
+        let own = share.await.unwrap();
+        assert_eq!(own.access, only(allowed));
+        sharer.share_folder_with(only(allowed)).await;
+        sharer.folder_until(is_ready).await;
+        assert_only(&sharer, &own, allowed, other).await;
+        let folders = sharer.transfers().folders();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].access, Some(only(allowed)));
+
+        sharer = sharer.restart(ask()).await;
+        sharer.folder_until(is_ready).await;
+        assert_only(&sharer, &own, allowed, other).await;
+    }
+
+    let error = first.sync_with(&sharer).await.unwrap_err();
+    assert!(error.contains("does not share a folder"), "{error}");
+    second.sync_with(&sharer).await.unwrap();
+    second.folder_until(is_ready).await;
+    assert_eq!(second.contents_of("a.txt"), "secret in a folder");
+
+    // The copy does not get any further changes from then on
+    sharer.share_folder_with(only(&first)).await;
+    sharer.put("a.txt", b"new");
+    let has_ended = |folder: &Folder| match &folder.state {
+        FolderState::Failed(error) => error.contains("does not share this folder"),
+        _ => false,
+    };
+    second.folder_until(has_ended).await;
+    assert_eq!(second.contents_of("a.txt"), "secret in a folder");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -972,7 +1121,7 @@ async fn a_folder_can_be_removed_and_shared_at_the_same_time() {
     let mut peer = Peer::start(ask()).await;
     for _ in 0..20 {
         let transfers = peer.transfers();
-        let share = || transfers.share_folder(peer.folder(), None);
+        let share = || transfers.share_folder(peer.folder(), None, Access::Everyone);
         // One of them may be too early
         let _ = tokio::join!(share(), transfers.remove_folder(peer.folder()), share());
     }
@@ -1066,9 +1215,8 @@ async fn two_folders_can_follow_each_other() {
 async fn a_folder_with_our_secrets_is_not_shared() {
     let peer = Peer::start(ask()).await;
     let share = |path: &Path, name: Option<&str>| {
-        let share = peer
-            .transfers()
-            .share_folder(path.into(), name.map(Into::into));
+        let (path, name) = (path.into(), name.map(Into::into));
+        let share = peer.transfers().share_folder(path, name, Access::Everyone);
         async { share.await.map_err(|e| e.to_string()) }
     };
     for path in [peer.dir.path(), peer.dir.path().parent().unwrap()] {
@@ -1094,13 +1242,14 @@ async fn files_can_be_passed_on_and_come_from_many_peers() {
     let publisher = Peer::start(ask()).await;
     let contents = contents(64 * CHUNK_SIZE);
     let file = publisher.file("a.bin", &contents);
-    let file = publisher.transfers().share(file).await.unwrap().file;
+    let file = publisher.share(file).await.unwrap().file;
     let mut sharers = Vec::new();
     for _ in 0..2 {
         let peer = Peer::start(ask()).await;
         let from = vec![publisher.addr.clone()];
         let id = ContentId::from_hex(&file).unwrap();
-        let id = peer.transfers().get_shared(id, from, true).await.unwrap();
+        let share = Some(Access::Everyone);
+        let id = peer.transfers().get_shared(id, from, share).await.unwrap();
         assert_eq!(peer.end_of(id).await.state, TransferState::Done);
         // It is known who it comes from
         let shared = peer.transfers().shared().await.unwrap();
@@ -1143,7 +1292,7 @@ async fn getting_a_file_goes_on_when_a_peer_comes_back() {
     let (mut sharer, receiver) = (Peer::start(ask()).await, Peer::start(ask()).await);
     let contents = contents(200 * CHUNK_SIZE);
     let path = sharer.file("a.bin", &contents);
-    let own = sharer.transfers().share(path.clone()).await.unwrap();
+    let own = sharer.share(path.clone()).await.unwrap();
     let id = receiver.get(&own.file, &[&sharer]).await.unwrap();
     receiver.wait_for(id, |transfer| transfer.done > 0).await;
     sharer = sharer.restart(ask()).await;
@@ -1158,7 +1307,7 @@ async fn getting_a_file_goes_on_when_a_peer_comes_back() {
     fs::write(&path, b"changed").unwrap();
     assert!(receiver.search("", &[&sharer]).await.is_empty());
     assert!(!sharer.transfers().shared().await.unwrap()[0].available);
-    let new = sharer.transfers().share(path).await.unwrap();
+    let new = sharer.share(path).await.unwrap();
     let found = receiver.search("", &[&sharer]).await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].file, new.file);
@@ -1169,7 +1318,7 @@ async fn wrong_chunks_do_not_get_in_the_way() {
     let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
     let contents = contents(20 * CHUNK_SIZE);
     let path = sharer.file("a.bin", &contents);
-    let own = sharer.transfers().share(path).await.unwrap();
+    let own = sharer.share(path).await.unwrap();
 
     let mut attacker = Attacker::start().await;
     let (hashes, file) = identify(&contents);
@@ -1205,7 +1354,7 @@ async fn wrong_chunks_do_not_get_in_the_way() {
 async fn wrong_details_do_not_get_in_the_way() {
     let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
     let path = sharer.file("a.txt", b"hello");
-    let own = sharer.transfers().share(path).await.unwrap();
+    let own = sharer.share(path).await.unwrap();
 
     let mut attacker = Attacker::start().await;
     let (hashes, file) = identify(b"hello");
@@ -1218,7 +1367,8 @@ async fn wrong_details_do_not_get_in_the_way() {
 
     let chunk = || DataReply::Data(b"hello".to_vec());
     let get = async {
-        let id = receiver.transfers().get_shared(file, from, true).await;
+        let share = Some(Access::Everyone);
+        let id = receiver.transfers().get_shared(file, from, share).await;
         let end = receiver.end_of(id.unwrap()).await;
         assert_eq!(end.state, TransferState::Done);
         assert_eq!((end.name, end.size, end.peer), (own.name, 5, sharer.id()));
@@ -1236,7 +1386,7 @@ async fn a_bad_peer_is_not_asked_again_while_the_good_one_is_away() {
     let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
     let contents = contents(200 * CHUNK_SIZE);
     let path = sharer.file("a.bin", &contents);
-    let own = sharer.transfers().share(path).await.unwrap();
+    let own = sharer.share(path).await.unwrap();
 
     let mut attacker = Attacker::start().await;
     let (hashes, file) = identify(&contents);
@@ -1250,7 +1400,7 @@ async fn a_bad_peer_is_not_asked_again_while_the_good_one_is_away() {
         DataReply::Data(vec![0; CHUNK_SIZE])
     };
     let get = async {
-        let id = receiver.transfers().get_shared(file, from, false).await;
+        let id = receiver.transfers().get_shared(file, from, None).await;
         let id = id.unwrap();
         // The attacker is known to be bad by now
         let is_known = |transfer: &Transfer| transfer.done > 0 && transfer.sources == Some(1);
@@ -1273,7 +1423,7 @@ async fn a_bad_peer_is_not_asked_again_while_the_good_one_is_away() {
 async fn a_file_that_is_changed_is_not_shared_any_more() {
     let (sharer, other) = (Peer::start(ask()).await, Attacker::start().await);
     let path = sharer.file("a.txt", b"hello");
-    sharer.transfers().share(path.clone()).await.unwrap();
+    sharer.share(path.clone()).await.unwrap();
     let (_, file) = identify(b"hello");
     let peer = other.network.connect_to_peer(sharer.addr.clone()).await;
     let peer = peer.unwrap();
@@ -1302,11 +1452,12 @@ async fn a_file_that_is_changed_is_not_shared_any_more() {
 async fn it_is_an_error_if_a_received_file_cannot_be_shared() {
     let (receiver, sharer) = (Peer::start(ask()).await, Peer::start(ask()).await);
     let path = sharer.file("a.txt", b"hello");
-    let own = sharer.transfers().share(path).await.unwrap();
+    let own = sharer.share(path).await.unwrap();
     fs::remove_dir(receiver.dir.path().join("shared")).unwrap();
     let file = ContentId::from_hex(&own.file).unwrap();
     let from = vec![sharer.addr.clone()];
-    let id = receiver.transfers().get_shared(file, from, true).await;
+    let share = Some(Access::Everyone);
+    let id = receiver.transfers().get_shared(file, from, share).await;
     let end = receiver.end_of(id.unwrap()).await;
     let TransferState::Failed(reason) = end.state else {
         panic!("{end:?}");

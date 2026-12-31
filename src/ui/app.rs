@@ -529,6 +529,7 @@ pub mod tests {
             id: id.into(),
             addresses: vec!["/ip4/192.0.2.1/tcp/8000".into()],
             connected: true,
+            relayed: false,
             local: false,
             cipherstream,
         }

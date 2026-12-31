@@ -3,6 +3,7 @@
 use super::super::super::folders::{Contents, Files, Scan, Source, Stored, scan, write_listing};
 use super::super::blocking;
 use super::{FolderHandle, FolderState, check_dir, interval_after};
+use crate::core::Access;
 use crate::protocol::ContentId;
 use std::collections::HashMap;
 use std::io;
@@ -16,17 +17,25 @@ pub(super) struct SharedFolder {
     name: String,
     dir: PathBuf,
     files: Arc<Files>,
+    access: Access,
     /// Whether others get what is in `files`
     is_published: bool,
 }
 
 impl SharedFolder {
-    pub(super) fn new(handle: FolderHandle, name: String, dir: PathBuf, files: Arc<Files>) -> Self {
+    pub(super) fn new(
+        handle: FolderHandle,
+        name: String,
+        dir: PathBuf,
+        files: Arc<Files>,
+        access: Access,
+    ) -> Self {
         Self {
             handle,
             name,
             dir,
             files,
+            access,
             is_published: false,
         }
     }
@@ -79,22 +88,27 @@ impl SharedFolder {
         let stored = Stored {
             name: self.name.clone(),
             dir: self.dir.clone(),
-            contents: Contents::Shared(self.files.clone()),
+            contents: Contents::Shared {
+                files: self.files.clone(),
+                access: self.access.clone(),
+            },
         };
         let (files, shared) = (self.files.clone(), self.handle.shared.clone());
         let wanted = self.handle.wanted.clone();
-        let listing = blocking(move || {
+        let publish = blocking(move || {
             let listing = write_listing(&files)?;
             let store = &shared.folders.store;
             store.save(&stored, &wanted)?;
             // Last, as this replaces the one that others may be getting
-            store.save_listing(&stored, &listing, &wanted)
+            let listing = store.save_listing(&stored, &listing, &wanted)?;
+            Ok((stored, listing))
         });
-        let listing = listing.await?;
+        let (stored, listing) = publish.await?;
         let (id, size) = (listing.1.id(), listing.1.size());
         let mut sources = contents_of(&self.files);
         sources.insert(id, Arc::new(listing));
         self.handle.update(|entry| {
+            entry.stored = stored;
             entry.sources = sources;
             entry.listing = Some((id, size));
             entry.folder.files = self.files.len();

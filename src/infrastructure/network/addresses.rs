@@ -60,9 +60,12 @@ fn is_dialable(addr: &Multiaddr) -> bool {
         Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
         _ => false,
     };
-    host && matches!(parts.next(), Some(Protocol::Tcp(_)))
-        && matches!(parts.next(), Some(Protocol::P2p(_)))
-        && parts.next().is_none()
+    let transport = match parts.next() {
+        Some(Protocol::Tcp(_)) => true,
+        Some(Protocol::Udp(_)) => parts.next() == Some(Protocol::QuicV1),
+        _ => false,
+    };
+    host && transport && matches!(parts.next(), Some(Protocol::P2p(_))) && parts.next().is_none()
 }
 
 /// Read a peer that a user entered, either as a peer ID or as an address
@@ -85,6 +88,33 @@ pub(crate) fn peer_id_of(addr: &Multiaddr) -> Option<PeerId> {
         Some(Protocol::P2p(peer_id)) => Some(peer_id),
         _ => None,
     }
+}
+
+/// Whether this leads directly to a peer, by TCP
+pub(super) fn is_tcp(addr: &Multiaddr) -> bool {
+    addr.iter().any(|part| matches!(part, Protocol::Tcp(_))) && !is_relayed(addr)
+}
+
+/// Whether this leads to a peer through a relay
+pub(super) fn is_relayed(addr: &Multiaddr) -> bool {
+    addr.iter().any(|part| part == Protocol::P2pCircuit)
+}
+
+/// The relay that an address leads through, and the address of that
+pub(super) fn relay_of(addr: &Multiaddr) -> Option<(PeerId, Multiaddr)> {
+    if !is_relayed(addr) {
+        return None;
+    }
+    let before_relay = |part: &Protocol| *part != Protocol::P2pCircuit;
+    let relay: Multiaddr = addr.iter().take_while(before_relay).collect();
+    Some((peer_id_of(&relay)?, relay))
+}
+
+/// Whether this can be the address of a relay, including its peer ID
+pub(crate) fn is_relay_address(addr: &Multiaddr) -> bool {
+    let is_id = |part: &Protocol| matches!(part, Protocol::P2p(_));
+    let ids = addr.iter().filter(is_id).count();
+    peer_id_of(addr).is_some() && ids == 1 && addr.iter().count() > 1 && !is_relayed(addr)
 }
 
 #[cfg(test)]
@@ -142,12 +172,28 @@ mod tests {
         assert!(dialable("/dns4/example.com/tcp/1"));
         assert!(!dialable("/ip4/127.0.0.1/tcp/1"));
         assert!(!dialable("/ip4/0.0.0.0/tcp/1"));
-        assert!(!dialable("/ip4/192.0.2.1/udp/1/quic-v1"));
+        assert!(dialable("/ip4/192.0.2.1/udp/1/quic-v1"));
+        assert!(!dialable("/ip4/192.0.2.1/udp/1"));
+        assert!(!dialable("/ip4/192.0.2.1/udp/1/quic-v1/webtransport"));
         assert!(!dialable("/ip4/192.0.2.1/tcp/1/ws"));
         assert!(!dialable(&format!(
             "/ip4/192.0.2.1/tcp/1/p2p/{}/p2p-circuit",
             PeerId::random()
         )));
+    }
+
+    #[test]
+    fn a_relayed_address_starts_with_that_of_the_relay() {
+        let (relay, peer) = (PeerId::random(), PeerId::random());
+        let address = format!("/ip4/192.0.2.1/tcp/1/p2p/{relay}");
+        let parsed = |addr: &str| relay_of(&addr.parse().unwrap());
+        let expected = Some((relay, address.parse().unwrap()));
+        assert_eq!(
+            parsed(&format!("{address}/p2p-circuit/p2p/{peer}")),
+            expected
+        );
+        assert_eq!(parsed(&address), None);
+        assert_eq!(parsed("/ip4/192.0.2.1/tcp/1/p2p-circuit"), None);
     }
 
     #[test]

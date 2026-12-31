@@ -1,7 +1,7 @@
 //! Shows peers and transfers in the terminal, and asks about offered files.
 
 use cipherstream::{
-    DomainResult,
+    Access, DomainResult,
     file_transfer::{
         Direction, Folder, FolderState, FoundFile, MAX_FOUND, OwnFile, Transfer, TransferState,
         Transfers,
@@ -35,6 +35,7 @@ pub fn print_peers(peers: &[PeerStatus], all: bool) {
 
 pub fn peer_state(peer: &PeerStatus) -> &'static str {
     match (peer.connected, peer.local) {
+        (true, _) if peer.relayed => "via relay",
         (true, _) => "connected",
         (false, true) => "local network",
         (false, false) => "disconnected",
@@ -82,8 +83,21 @@ pub fn print_shared(files: &[OwnFile]) {
         println!("{:11}{}", "", file.file);
         println!("{:11}{}", "", file.path);
         println!("{:11}published by {}", "", file.publisher);
+        println!("{:11}shared with {}", "", describe_access(&file.access));
         if !file.available {
             println!("{:11}changed or removed, so nobody can get it", "");
+        }
+    }
+}
+
+/// Whom something is shared with
+pub fn describe_access(access: &Access) -> String {
+    match access {
+        Access::Everyone => "everybody".into(),
+        Access::Only(peers) if peers.is_empty() => "nobody".into(),
+        Access::Only(peers) => {
+            let peers: Vec<_> = peers.iter().map(ToString::to_string).collect();
+            peers.join(", ")
         }
     }
 }
@@ -124,6 +138,8 @@ pub fn print_folders(folders: &[Folder]) {
 fn describe_folder(folder: &Folder) -> Vec<String> {
     let mut lines = vec![folder.path.clone()];
     lines.extend(folder.peer.as_ref().map(|peer| format!("shared by {peer}")));
+    let access = folder.access.as_ref().map(describe_access);
+    lines.extend(access.map(|access| format!("shared with {access}")));
     lines.push(match (&folder.state, &folder.peer) {
         (FolderState::Checking, _) => "looking at the files".into(),
         (FolderState::Syncing, _) => {
@@ -407,6 +423,7 @@ mod tests {
             name: "notes".into(),
             path: "/notes".into(),
             peer: Some("peer".into()),
+            access: None,
             files: 4,
             size: 8,
             missing: 1,
@@ -426,6 +443,11 @@ mod tests {
         assert_eq!(lines[2], "up to date");
         assert!(lines[3].starts_with("2 files not copied"));
         assert!(lines[4].starts_with("1 file left out"));
+
+        folder.peer = None;
+        folder.access = Some(Access::Everyone);
+        let lines = describe_folder(&folder);
+        assert_eq!(lines[1..3], ["shared with everybody", "shared"]);
     }
 
     #[test]

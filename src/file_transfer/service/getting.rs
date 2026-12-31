@@ -13,7 +13,7 @@ use super::retries::Retries;
 use super::search::{FoundPeers, Verified, most_common};
 use super::sharing::OwnFile;
 use super::{Shared, Transfers, blocking};
-use crate::core::DomainResult;
+use crate::core::{Access, DomainResult};
 use crate::protocol::{ContentId, Offer, SharedFile};
 use libp2p::{Multiaddr, PeerId};
 use std::collections::HashSet;
@@ -38,21 +38,21 @@ pub(super) struct Wanted {
     pub(super) from: Vec<Multiaddr>,
     /// Those whose data was not usable, so that they are not asked again
     pub(super) bad: HashSet<PeerId>,
-    /// Share it as soon as we have it
-    share: bool,
+    /// With whom to share it as soon as we have it
+    share: Option<Access>,
     pub(super) retries: Retries,
     /// When we last began to look for peers, or to get something from them, or got it
     pub(super) started: Instant,
 }
 
 impl Transfers {
-    /// Start to get a file from all peers that share it, and then share it as well
-    /// if that is wanted. Returns the ID of the transfer once there is such a peer.
+    /// Start to get a file from all peers that share it with us, and then share it with
+    /// whoever `share` allows. Returns the ID of the transfer once there is such a peer.
     pub async fn get_shared(
         &self,
         file: ContentId,
         from: Vec<Multiaddr>,
-        share: bool,
+        share: Option<Access>,
     ) -> DomainResult<u64> {
         if let Some(own) = self.shared.index.get(file) {
             let own = blocking(move || Ok(OwnFile::new(&own))).await?;
@@ -63,7 +63,7 @@ impl Transfers {
         let found = self.shared.find_file(file, &from).await?;
         // Not certain yet, see `confirm`
         let Verified { details, publisher } = most_common(found.values())
-            .ok_or("None of the peers that we are connected to shares this file")?;
+            .ok_or("None of the peers that we are connected to shares this file with us")?;
 
         let peers: Vec<_> = found.keys().copied().collect();
         let local = self.shared.network.local_peer_id();
@@ -211,7 +211,7 @@ impl Incoming {
     /// Share the file that we just got, if our user wants that
     pub(super) async fn share_received(&mut self, path: PathBuf) -> io::Result<()> {
         let Some(Wanted {
-            share: true,
+            share: Some(access),
             confirmed: Some((details, hashes)),
             ..
         }) = self.wanted.take()
@@ -223,7 +223,12 @@ impl Incoming {
             let source = SourceFile::new(fs::canonicalize(path)?)?;
             let source = Arc::new((source, hashes));
             // Passes on who has published it
-            index.add(IndexedFile { details, source }, || true)
+            let file = IndexedFile {
+                details,
+                source,
+                access,
+            };
+            index.add(file, || true)
         };
         blocking(add).await
     }

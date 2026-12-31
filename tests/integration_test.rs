@@ -1,3 +1,4 @@
+use libp2p::PeerId;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -23,12 +24,14 @@ impl Drop for TestNode {
 }
 
 impl TestNode {
-    /// Start a node and wait until it accepts connections
     fn start(dir: &Path, options: &[&str]) -> Self {
+        Self::run(dir, &[&START, options].concat())
+    }
+
+    fn run(dir: &Path, args: &[&str]) -> Self {
         let mut process = cipherstream(dir)
             .env("RUST_LOG", "info,libp2p_swarm=warn")
-            .args(START)
-            .args(options)
+            .args(args)
             .stdout(Stdio::piped())
             .spawn()
             .expect("Failed to start node");
@@ -143,10 +146,10 @@ fn commands_use_the_running_node() {
 
     let node = TestNode::start(first, &[]);
     let id = node.wait_for("Local peer id: ");
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
     let other_id = other.wait_for("Local peer id: ");
-    other.wait_for("Node started on port");
+    other.wait_for("Node started");
 
     let error = run(first, &START).unwrap_err();
     assert!(error.contains("already running"), "{error}");
@@ -174,7 +177,7 @@ fn commands_use_the_running_node() {
     let trust = ["--accept-from", &other_id, "--download-dir", "received"];
     let node = TestNode::start(first, &trust);
     assert_eq!(node.wait_for("Local peer id: "), id);
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
 
     let sent = run(second, &["send", "a.txt", "--to", &address_of(first)]).unwrap();
     assert_eq!(sent.trim(), format!("Sent a.txt (5 B) to {id}"));
@@ -194,9 +197,10 @@ fn files_can_be_shared_and_got() {
     let (first, second) = (first.path(), second.path());
     let node = TestNode::start(first, &[]);
     let id = node.wait_for("Local peer id: ");
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
-    other.wait_for("Node started on port");
+    let other_id = other.wait_for("Local peer id: ");
+    other.wait_for("Node started");
     let address = address_of(first);
 
     assert_eq!(
@@ -205,10 +209,26 @@ fn files_can_be_shared_and_got() {
     );
     fs::write(first.join("a.txt"), "hello").unwrap();
     fs::write(first.join("b.txt"), "world").unwrap();
-    let error = run(first, &["share", "c.txt"]).unwrap_err();
+    let error = run(first, &["share", "c.txt", "--public"]).unwrap_err();
     assert!(error.contains("c.txt"), "{error}");
-    let shared = run(first, &["share", "a.txt", "b.txt"]).unwrap();
-    assert!(shared.starts_with("Sharing a.txt (5 B)\n"), "{shared}");
+    // It has to be said who gets the files
+    let error = run(first, &["share", "a.txt"]).unwrap_err();
+    assert!(error.contains("--allow <PEER_ID>|--public"), "{error}");
+    let both = ["share", "a.txt", "--public", "--allow", &id];
+    assert!(run(first, &both).is_err());
+
+    // Only our own node so far, which is nobody else
+    let shared = run(first, &["share", "a.txt", "b.txt", "--allow", &id]).unwrap();
+    let expected = format!("Sharing a.txt (5 B) with {id}\n");
+    assert!(shared.starts_with(&expected), "{shared}");
+    let found = run(second, &["search", "--from", &address]).unwrap();
+    assert_eq!(found.trim(), "No files found");
+    let both = ["--allow", &other_id, "--allow", &id];
+    let mut peers = [id.as_str(), &other_id];
+    peers.sort();
+    let with_both = format!("with {}\n", peers.join(", "));
+    let shared = run(first, &[&["share", "a.txt", "b.txt"][..], &both].concat()).unwrap();
+    assert_eq!(shared.matches(&with_both).count(), 2, "{shared}");
     let line = shared.lines().nth(1).unwrap();
     let (_, file) = line.split_once("cipherstream get ").unwrap();
     let shared = run(first, &["shared"]).unwrap();
@@ -216,6 +236,8 @@ fn files_can_be_shared_and_got() {
         shared.contains(file) && shared.contains("b.txt"),
         "{shared}"
     );
+    let access = format!("shared {with_both}");
+    assert_eq!(shared.matches(&access).count(), 2, "{shared}");
 
     let found = run(second, &["search", "c.txt", "--from", &address]).unwrap();
     assert_eq!(found.trim(), "No files found");
@@ -223,7 +245,11 @@ fn files_can_be_shared_and_got() {
     assert!(found.contains(file) && !found.contains("b.txt"), "{found}");
     let error = run(second, &["get", "a.txt"]).unwrap_err();
     assert!(error.contains("not the ID of a file"), "{error}");
-    let got = run(second, &["get", file, "--share"]).unwrap();
+    // These only make sense together
+    for incomplete in ["--share", "--public"] {
+        assert!(run(second, &["get", file, incomplete]).is_err());
+    }
+    let got = run(second, &[&["get", file, "--share"][..], &both].concat()).unwrap();
     let expected = format!("Received a.txt (5 B), published by {id}\n");
     let path = got.strip_prefix(&expected).unwrap().trim();
     assert_eq!(fs::read_to_string(second.join(path)).unwrap(), "hello");
@@ -232,6 +258,10 @@ fn files_can_be_shared_and_got() {
     assert!(transfers.contains(&publisher), "{transfers}");
     let shared = run(second, &["shared"]).unwrap();
     assert!(shared.contains(&publisher), "{shared}");
+    assert!(shared.contains(&access), "{shared}");
+    run(second, &["share", path, "--public"]).unwrap();
+    let shared = run(second, &["shared"]).unwrap();
+    assert!(shared.contains("shared with everybody"), "{shared}");
 
     // Both a path and an ID will do
     let done = "Stopped sharing a.txt";
@@ -239,6 +269,35 @@ fn files_can_be_shared_and_got() {
     assert_eq!(run(second, &["unshare", file]).unwrap().trim(), done);
     let error = run(second, &["get", file]).unwrap_err();
     assert!(error.contains("None of the peers"), "{error}");
+}
+
+#[test]
+fn nodes_can_use_a_relay() {
+    let (relay_dir, first) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (relay_dir, first) = (relay_dir.path(), first.path());
+    assert!(run(relay_dir, &["relay", "--port", "0"]).is_err());
+
+    // The relay has to know the peer ID before the node uses it
+    let node = TestNode::start(first, &[]);
+    let id = node.wait_for("Local peer id: ");
+    drop(node);
+    let relay = TestNode::run(relay_dir, &["relay", "--port", "0", "--allow", &id]);
+    let address = relay.wait_for("Relay address: ");
+
+    let node = TestNode::start(first, &["--relay", &address]);
+    node.wait_for("Peers can connect through the relay ");
+    // Nodes on the same computer find each other without this, so that it leads to the
+    // node is tested elsewhere
+    let relayed = format!("{address}/p2p-circuit/p2p/{id}");
+    let status = run(first, &["status"]).unwrap();
+    assert!(status.contains(&relayed), "{status}");
+
+    // They would have the same peer ID
+    assert!(run(relay_dir, &START).is_err());
+    drop(node);
+    let incomplete = address.split("/p2p/").next().unwrap();
+    let error = run(first, &[&START[..], &["--relay", incomplete]].concat()).unwrap_err();
+    assert!(error.contains("Not the address of a relay"), "{error}");
 }
 
 /// Wait until the only folder of the node that is running in `dir` is like this
@@ -260,14 +319,14 @@ fn folders_can_be_shared_and_synced() {
     let (first, second) = (first.path(), second.path());
     let node = TestNode::start(first, &[]);
     let id = node.wait_for("Local peer id: ");
-    node.wait_for("Node started on port");
+    node.wait_for("Node started");
     let other = TestNode::start(second, &[]);
-    other.wait_for("Node started on port");
+    other.wait_for("Node started");
     let address = address_of(first);
 
     let folders = run(first, &["folder", "list"]).unwrap();
     assert_eq!(folders.trim(), "No folders are shared or synced");
-    let error = run(first, &["folder", "share", "."]).unwrap_err();
+    let error = run(first, &["folder", "share", ".", "--public"]).unwrap_err();
     assert!(error.contains("which is secret"), "{error}");
     let sub = first.join("my notes").join("sub");
     fs::create_dir_all(&sub).unwrap();
@@ -275,7 +334,21 @@ fn folders_can_be_shared_and_synced() {
     let file = fs::File::create(sub.join("a.txt")).unwrap();
     let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
     file.set_modified(earlier).unwrap();
-    let shared = run(first, &["folder", "share", "my notes"]).unwrap();
+    assert!(run(first, &["folder", "share", "my notes"]).is_err());
+    let other_id = PeerId::random().to_string();
+    let both = ["--allow", &id, "--allow", &other_id];
+    run(
+        first,
+        &[&["folder", "share", "my notes"][..], &both].concat(),
+    )
+    .unwrap();
+    let folders = run(first, &["folder", "list"]).unwrap();
+    assert!(
+        folders.contains(&id) && folders.contains(&other_id),
+        "{folders}"
+    );
+    let shared = run(first, &["folder", "share", "my notes", "--public"]).unwrap();
+    assert!(shared.contains(" as my notes with everybody\n"), "{shared}");
     let sync = format!("cipherstream folder sync {id} \"my notes\" FOLDER");
     assert!(shared.contains(&sync), "{shared}");
     let folders = wait_for_folder(first, " shared\n");
@@ -316,10 +389,10 @@ fn test_peer_discovery_and_transfer() {
     // The peer ID is logged first, but only a node that is listening has started
     let receiver = TestNode::start(&receiver_dir, &["--accept-all"]);
     let receiver_id = receiver.wait_for("Local peer id: ");
-    receiver.wait_for("Node started on port");
+    receiver.wait_for("Node started");
 
     let sender = TestNode::start(&sender_dir, &[]);
-    sender.wait_for("Node started on port");
+    sender.wait_for("Node started");
     wait_until_connected(&sender_dir, &receiver_id);
 
     let sent = run(
