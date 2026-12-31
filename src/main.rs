@@ -4,14 +4,17 @@ mod logging;
 mod ui;
 
 use cipherstream::{
-    AppConfig, DomainResult, LibP2pNetworkService, control,
-    file_transfer::{AcceptPolicy, Access},
-    infrastructure::{data_dir::DataDir, network::NetworkEvent},
+    Access, AppConfig, DomainResult, LibP2pNetworkService, control,
+    file_transfer::AcceptPolicy,
+    infrastructure::{
+        data_dir::DataDir,
+        network::{NetworkEvent, Relay},
+    },
     node::Node,
     protocol::ContentId,
 };
 use clap::Parser;
-use cli::{Cli, Commands, FolderCommands, StartOptions};
+use cli::{Cli, Commands, FolderCommands, RelayOptions, StartOptions};
 use console::{Progress, format_size};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,7 +39,10 @@ async fn run(cli: Cli) -> DomainResult<()> {
         .unwrap_or_else(|| AppConfig::default().data_directory);
     let data_dir = data_dir.as_path();
 
-    if !matches!(cli.command, Commands::Start(_) | Commands::Ui) {
+    if !matches!(
+        cli.command,
+        Commands::Start(_) | Commands::Relay(_) | Commands::Ui
+    ) {
         logging::init_for_command(cli.quiet);
     }
 
@@ -93,6 +99,7 @@ async fn run(cli: Cli) -> DomainResult<()> {
             let peers = control::peers(data_dir).await?;
             console::print_peers(&peers, all);
         }
+        Commands::Relay(options) => relay(data_dir, options, cli.quiet).await?,
         Commands::Discover {
             duration_secs,
             port,
@@ -125,8 +132,9 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
         ..AppConfig::default()
     };
     if options.local_only {
-        config.network.bootstrap_peers.clear();
+        config.network.stay_local();
     }
+    config.network.relays = options.relay;
 
     config.validate()?;
     config.ensure_directories()?;
@@ -148,6 +156,23 @@ async fn start(data_dir: &Path, options: StartOptions, quiet: bool) -> DomainRes
         result = terminated() => result?,
         () = console::ask_about_files(node.transfers()), if ask => {}
         result = ui::run(data_dir, true), if interactive => result?,
+    }
+    info!("Shutting down");
+    Ok(())
+}
+
+/// Run a relay until the user ends it
+async fn relay(data_dir: &Path, options: RelayOptions, quiet: bool) -> DomainResult<()> {
+    let dir = DataDir::open(data_dir)?;
+    let _guard = logging::init_for_node(&data_dir.join("logs"), quiet, true)?;
+    let access = Access::from(options.users);
+    let relay = Relay::new(options.port, &access, dir)?;
+    info!("Can be used by {}", console::describe_access(&access));
+
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        result = terminated() => result?,
+        () = relay.run() => {}
     }
     info!("Shutting down");
     Ok(())
@@ -259,10 +284,12 @@ async fn discover(duration_secs: u64, port: u16) -> DomainResult<()> {
     info!("Discovering peers for {duration_secs} seconds...");
 
     // Minimal ephemeral setup to leverage the network service
-    let config = AppConfig {
+    let mut config = AppConfig {
         default_port: port,
         ..AppConfig::default()
     };
+    // It is not worth it for a few seconds
+    config.network.port_mapping = false;
     let network_service = LibP2pNetworkService::new(Arc::new(config))
         .await
         .map_err(|e| format!("Failed to create network service: {}", e))?;

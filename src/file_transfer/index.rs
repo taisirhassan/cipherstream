@@ -3,8 +3,8 @@
 //! Each one is kept in a file of its own in the data directory, together with its
 //! hashes. So nothing has to be read again when the node is restarted.
 
-use super::access::Access;
 use super::files::{ChunkHashes, SourceFile, create_private_dir};
+use crate::core::Access;
 use crate::infrastructure::data_dir::DataDir;
 use crate::protocol::{ContentId, MAX_RESULTS, Query, SharedFile};
 use libp2p::PeerId;

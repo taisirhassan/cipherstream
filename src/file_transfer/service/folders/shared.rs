@@ -1,9 +1,9 @@
 //! Keeps the list of a folder that we share up to date.
 
-use super::super::super::access::Access;
 use super::super::super::folders::{Contents, Files, Scan, Source, Stored, scan, write_listing};
 use super::super::blocking;
 use super::{FolderHandle, FolderState, check_dir, interval_after};
+use crate::core::Access;
 use crate::protocol::ContentId;
 use std::collections::HashMap;
 use std::io;

@@ -3,7 +3,7 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;
 
-// Hashing, encryption, and the error type that everything uses
+// Hashing, encryption, who can get what, and the error type that everything uses
 pub mod core;
 
 // What nodes say to each other. The layers below build on this one.
@@ -19,5 +19,5 @@ pub mod file_transfer;
 pub mod control;
 pub mod node;
 
-pub use core::{DomainResult, crypto};
+pub use core::{Access, DomainResult, crypto};
 pub use infrastructure::{AppConfig, LibP2pNetworkService};

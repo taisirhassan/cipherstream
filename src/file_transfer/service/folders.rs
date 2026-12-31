@@ -14,12 +14,11 @@ mod synced;
 
 use self::shared::SharedFolder;
 use self::synced::SyncedFolder;
-use super::super::access::Access;
 use super::super::files::Downloads;
 use super::super::folders::{self, Contents, FolderStore, Source, Stored};
 use super::super::index;
 use super::{Shared, Transfers, blocking, open_downloads};
-use crate::core::DomainResult;
+use crate::core::{Access, DomainResult};
 use crate::protocol::{ContentId, DataReply, DataRequest, MAX_COPIED, check_name, printable};
 use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};

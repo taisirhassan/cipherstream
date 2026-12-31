@@ -1,10 +1,10 @@
-//! Who can get what this node shares.
+//! Who can get what a node shares, or use a relay.
 
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Who can find and get a file or a folder that we share
+/// Who can find and get a file or a folder that we share, or use our relay
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Access {
     /// Any peer that connects to us

@@ -1,8 +1,8 @@
 //! Remembers the folders when the node is restarted.
 
-use super::super::access::Access;
 use super::super::files::{SourceFile, create_private_dir};
 use super::{Coming, Copies, Files, Source, cancelled};
+use crate::core::Access;
 use crate::infrastructure::data_dir::DataDir;
 use crate::infrastructure::network::peer_id_of;
 use libp2p::{Multiaddr, PeerId};

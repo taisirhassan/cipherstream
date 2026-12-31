@@ -1,10 +1,10 @@
 //! Shows peers and transfers in the terminal, and asks about offered files.
 
 use cipherstream::{
-    DomainResult,
+    Access, DomainResult,
     file_transfer::{
-        Access, Direction, Folder, FolderState, FoundFile, MAX_FOUND, OwnFile, Transfer,
-        TransferState, Transfers,
+        Direction, Folder, FolderState, FoundFile, MAX_FOUND, OwnFile, Transfer, TransferState,
+        Transfers,
     },
     infrastructure::network::PeerStatus,
 };
@@ -35,6 +35,7 @@ pub fn print_peers(peers: &[PeerStatus], all: bool) {
 
 pub fn peer_state(peer: &PeerStatus) -> &'static str {
     match (peer.connected, peer.local) {
+        (true, _) if peer.relayed => "via relay",
         (true, _) => "connected",
         (false, true) => "local network",
         (false, false) => "disconnected",

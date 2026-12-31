@@ -1,5 +1,8 @@
+use super::network::{is_relay_address, peer_id_of};
 use crate::core::DomainResult;
+use libp2p::Multiaddr;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Public IPFS bootstrap nodes, used to join the global Kademlia DHT.
@@ -23,14 +26,28 @@ pub struct AppConfig {
 /// Network-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
-    /// Kademlia entry points. Leaving this empty turns the DHT off, so that
-    /// peers are only found on the local network.
+    /// Kademlia entry points. Leaving this empty turns the DHT off, so that peers are
+    /// only found on the local network and through our relays.
     pub bootstrap_peers: Vec<String>,
     /// Find peers on the local network, and let them find us
     pub local_discovery: bool,
+    /// Ask the router to pass on connections from the internet (UPnP)
+    pub port_mapping: bool,
+    /// Relays that peers can reach us through, and we them, with one address each. It
+    /// ends in the peer ID of the relay.
+    pub relays: Vec<Multiaddr>,
     /// Peers found on the local network count towards this limit, but are never
     /// refused because of it.
     pub max_connections: usize,
+}
+
+impl NetworkConfig {
+    /// Turn off the DHT and UPnP, which would let the internet know about this node. It
+    /// still uses the relays, and connects to the addresses that it is given.
+    pub fn stay_local(&mut self) {
+        self.bootstrap_peers.clear();
+        self.port_mapping = false;
+    }
 }
 
 impl Default for AppConfig {
@@ -45,6 +62,8 @@ impl Default for AppConfig {
             network: NetworkConfig {
                 bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS.map(String::from).to_vec(),
                 local_discovery: true,
+                port_mapping: true,
+                relays: Vec::new(),
                 max_connections: 100,
             },
         }
@@ -86,6 +105,19 @@ impl AppConfig {
         if self.network.max_connections == 0 {
             return Err("Max connections must be greater than 0".into());
         }
+        let mut ids = HashSet::new();
+        for relay in &self.network.relays {
+            if !ids.insert(peer_id_of(relay)) {
+                let error = format!("There is another address of the same relay as {relay}");
+                return Err(error.into());
+            }
+            if !is_relay_address(relay) {
+                return Err(format!(
+                    "Not the address of a relay: {relay}. It has to end in /p2p/ and a peer ID"
+                )
+                .into());
+            }
+        }
 
         Ok(())
     }
@@ -100,6 +132,26 @@ mod tests {
         let config = AppConfig::default();
         config.validate().expect("Default config should be valid");
         assert!(config.default_port > 0);
+    }
+
+    #[test]
+    fn relays_need_an_address_and_a_peer_id() {
+        let check = |relays: &[&str]| {
+            let mut config = AppConfig::default();
+            config.network.relays = relays.iter().map(|r| r.parse().unwrap()).collect();
+            config.validate()
+        };
+        let id = libp2p::PeerId::random();
+        let tcp = format!("/ip4/192.0.2.1/tcp/1/p2p/{id}");
+        let quic = format!("/dns4/example.com/udp/1/quic-v1/p2p/{id}");
+        check(&[&tcp]).unwrap();
+        check(&[&quic]).unwrap();
+        // The same relay
+        assert!(check(&[&tcp, &quic]).is_err());
+        assert!(check(&["/ip4/192.0.2.1/tcp/1"]).is_err());
+        assert!(check(&[&format!("/p2p/{id}")]).is_err());
+        assert!(check(&[&format!("{tcp}/p2p/{id}")]).is_err());
+        assert!(check(&[&format!("{tcp}/p2p-circuit/p2p/{id}")]).is_err());
     }
 
     #[test]

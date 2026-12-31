@@ -4,7 +4,6 @@
 //! This is about finding and choosing those; the rest is the same as for a file
 //! that a peer has offered, see `receiving`.
 
-use super::super::access::Access;
 use super::super::fetch::Sources;
 use super::super::files::{ChunkHashes, SourceFile};
 use super::super::index::IndexedFile;
@@ -14,7 +13,7 @@ use super::retries::Retries;
 use super::search::{FoundPeers, Verified, most_common};
 use super::sharing::OwnFile;
 use super::{Shared, Transfers, blocking};
-use crate::core::DomainResult;
+use crate::core::{Access, DomainResult};
 use crate::protocol::{ContentId, Offer, SharedFile};
 use libp2p::{Multiaddr, PeerId};
 use std::collections::HashSet;

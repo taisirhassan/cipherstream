@@ -1,11 +1,10 @@
 //! Sharing files with some peers, or with everybody. They find them with `search`,
 //! and then request them, see `answering`.
 
-use super::super::access::Access;
 use super::super::files::SourceFile;
 use super::super::index::IndexedFile;
 use super::{Transfers, blocking};
-use crate::core::DomainResult;
+use crate::core::{Access, DomainResult};
 use crate::protocol::{ContentId, SharedFile, check_name, printable};
 use serde::{Deserialize, Serialize};
 use std::fs;

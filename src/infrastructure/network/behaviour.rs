@@ -10,7 +10,8 @@ use crate::protocol::{
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
     connection_limits::{self, ConnectionLimits},
-    gossipsub, identify, identity, kad, mdns, noise, ping, request_response, tcp, yamux,
+    dcutr, gossipsub, identify, identity, kad, mdns, noise, ping, relay, request_response, tcp,
+    upnp, yamux,
 };
 use std::time::Duration;
 use tracing::{info, warn};
@@ -24,8 +25,9 @@ mod combined {
     use super::{Kademlia, Requests};
     use crate::protocol::{DataReply, DataRequest, Offer, OfferReply};
     use libp2p::{
-        connection_limits, gossipsub, identify, mdns, ping,
+        connection_limits, dcutr, gossipsub, identify, mdns, ping, relay,
         swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
+        upnp,
     };
 
     /// Network behavior combining all libp2p protocols including advanced features
@@ -39,6 +41,12 @@ mod combined {
         pub ping: ping::Behaviour,
         pub offers: Requests<Offer, OfferReply>,
         pub data: Requests<DataRequest, DataReply>,
+        /// Connects to peers through relays, and lets them connect to us
+        pub relay_client: relay::client::Behaviour,
+        /// Replaces connections through relays by direct ones, if possible
+        pub hole_punching: dcutr::Behaviour,
+        /// Off when `port_mapping` is not configured
+        pub port_mapping: Toggle<upnp::tokio::Behaviour>,
         /// Off when `local_discovery` is not configured
         pub mdns: Toggle<mdns::tokio::Behaviour>,
         /// Off when no bootstrap peers are configured
@@ -52,8 +60,9 @@ type Requests<Request, Response> = request_response::Behaviour<MessageCodec<Requ
 /// Tells peers that we run CipherStream
 pub(super) const PROTOCOL_VERSION: &str = "/cipherstream/1.0.0";
 
-/// Two peers that dial each other at the same time end up with two connections
-const MAX_CONNECTIONS_PER_PEER: u32 = 2;
+/// Two peers that dial each other at the same time end up with two connections. If
+/// they do so through a relay, they need room for the direct ones as well.
+const MAX_CONNECTIONS_PER_PEER: u32 = 4;
 
 /// File offers that are unanswered or being transferred, per connection. There
 /// are some in both directions, and those that were cancelled take a moment to
@@ -79,7 +88,6 @@ pub(super) fn build_swarm(
     config: &NetworkConfig,
     local_key: identity::Keypair,
 ) -> DomainResult<Swarm<CipherStreamBehaviour>> {
-    let behaviour = CipherStreamBehaviour::new(config, &local_key)?;
     let swarm = SwarmBuilder::with_existing_identity(local_key)
         .with_tokio()
         .with_tcp(
@@ -88,10 +96,17 @@ pub(super) fn build_swarm(
             yamux::Config::default,
         )
         .map_err(|e| format!("Failed to build transport: {}", e))?
+        // Gets through more home routers than TCP does
+        .with_quic()
         // Needed to dial /dnsaddr and /dns addresses such as the bootstrap peers
         .with_dns()
         .map_err(|e| format!("Failed to set up DNS: {}", e))?
-        .with_behaviour(|_| Ok(behaviour))
+        // What goes through a relay is encrypted for the peer behind it
+        .with_relay_client(noise::Config::new, yamux::Config::default)
+        .map_err(|e| format!("Failed to build relay transport: {}", e))?
+        .with_behaviour(|local_key, relay_client| {
+            CipherStreamBehaviour::new(config, local_key, relay_client)
+        })
         .map_err(|e| format!("Failed to build behaviour: {}", e))?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
         .build();
@@ -99,7 +114,11 @@ pub(super) fn build_swarm(
 }
 
 impl CipherStreamBehaviour {
-    fn new(config: &NetworkConfig, local_key: &identity::Keypair) -> DomainResult<Self> {
+    fn new(
+        config: &NetworkConfig,
+        local_key: &identity::Keypair,
+        relay_client: relay::client::Behaviour,
+    ) -> DomainResult<Self> {
         let local_peer_id = PeerId::from(local_key.public());
 
         let identify = identify::Behaviour::new(identify::Config::new(
@@ -115,6 +134,7 @@ impl CipherStreamBehaviour {
         // us to the global DHT.
         let dht_enabled = !config.bootstrap_peers.is_empty();
         let kademlia = dht_enabled.then(|| join_dht(local_peer_id, &config.bootstrap_peers));
+        let upnp = config.port_mapping.then(upnp::tokio::Behaviour::default);
 
         Ok(Self {
             limits: limit_connections(config.max_connections),
@@ -123,6 +143,9 @@ impl CipherStreamBehaviour {
             ping: ping::Behaviour::default(),
             offers: requests(OFFER_PROTOCOL, OFFER_TIMEOUT, MAX_OFFER_STREAMS),
             data: requests(DATA_PROTOCOL, DATA_TIMEOUT, MAX_DATA_STREAMS),
+            relay_client,
+            hole_punching: dcutr::Behaviour::new(local_peer_id),
+            port_mapping: upnp.into(),
             mdns: mdns.into(),
             kademlia: kademlia.into(),
         })
@@ -267,8 +290,9 @@ mod tests {
     fn connections_per_peer_are_limited() {
         let mut limits = limit_connections(8);
         let peer = PeerId::random();
-        assert!(connect(&mut limits, peer, true));
-        assert!(connect(&mut limits, peer, false));
+        for incoming in [true, false, true, false] {
+            assert!(connect(&mut limits, peer, incoming));
+        }
         assert!(!connect(&mut limits, peer, true));
         assert!(!connect(&mut limits, peer, false));
         assert!(connect(&mut limits, PeerId::random(), true));

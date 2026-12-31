@@ -8,8 +8,8 @@
 //! each change. `Request::Share` is answered with `null` now and then until it is
 //! done.
 
-use crate::core::{DomainResult, crypto};
-use crate::file_transfer::{Access, Folder, FoundFile, OwnFile, Transfer, Transfers};
+use crate::core::{Access, DomainResult, crypto};
+use crate::file_transfer::{Folder, FoundFile, OwnFile, Transfer, Transfers};
 use crate::infrastructure::{
     data_dir::DataDir,
     network::{LibP2pNetworkService, NodeStatus, PeerStatus, parse_peer},
@@ -683,7 +683,7 @@ mod tests {
             download_directory: dir.join("downloads"),
             ..AppConfig::default()
         };
-        config.network.bootstrap_peers.clear();
+        config.network.stay_local();
         config.network.local_discovery = false;
         let dir = DataDir::open(dir).unwrap();
         Node::start(Arc::new(config), dir, AcceptPolicy::default())

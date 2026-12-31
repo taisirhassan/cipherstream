@@ -15,7 +15,12 @@ libp2p = { version = "0.57", features = [
     "ping",
     "noise",
     "tcp",
+    "quic",
     "yamux",
+    # Connections through home routers
+    "relay",
+    "dcutr",
+    "upnp",
     "macros",
     "dns",
     "request-response",

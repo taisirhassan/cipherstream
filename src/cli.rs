@@ -1,8 +1,8 @@
 //! The commands and their options. The comments are what `--help` shows.
 
-use cipherstream::file_transfer::Access;
+use cipherstream::Access;
 use clap::{Args, Parser, Subcommand};
-use libp2p::PeerId;
+use libp2p::{Multiaddr, PeerId};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -119,6 +119,10 @@ pub enum Commands {
         #[arg(short, long)]
         all: bool,
     },
+    /// Run a relay, which connects peers to each other if their routers do not let
+    /// them in. It has to run where all of them can reach it, such as on a server.
+    /// It cannot read what it passes on.
+    Relay(RelayOptions),
     /// Discover peers for a short period and print events
     Discover {
         /// Duration in seconds to listen for discovery events
@@ -183,23 +187,63 @@ pub struct AccessOptions {
 
 impl From<AccessOptions> for Access {
     fn from(options: AccessOptions) -> Self {
-        match options.public {
-            true => Self::Everyone,
-            false => Self::Only(options.allow.into_iter().collect()),
-        }
+        access(options.allow, options.public)
+    }
+}
+
+fn access(allow: Vec<PeerId>, public: bool) -> Access {
+    match public {
+        true => Access::Everyone,
+        false => Access::Only(allow.into_iter().collect()),
+    }
+}
+
+#[derive(Args)]
+pub struct RelayOptions {
+    /// TCP and UDP port to listen on (0 picks free ones)
+    #[arg(short, long, default_value_t = 8000)]
+    pub port: u16,
+
+    #[command(flatten)]
+    pub users: RelayUsers,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct RelayUsers {
+    /// Allow this peer to use the relay (repeatable). Both the peer that connects and
+    /// the one that it connects to have to be allowed.
+    #[arg(long, value_name = "PEER_ID")]
+    allow: Vec<PeerId>,
+
+    /// Allow everybody to use the relay, and with it your bandwidth
+    #[arg(long)]
+    public: bool,
+}
+
+impl From<RelayUsers> for Access {
+    fn from(users: RelayUsers) -> Self {
+        access(users.allow, users.public)
     }
 }
 
 #[derive(Args)]
 pub struct StartOptions {
-    /// Port to listen on (0 picks a free one)
+    /// TCP and UDP port to listen on (0 picks free ones)
     #[arg(short, long, default_value_t = 8000)]
     pub port: u16,
 
-    /// Stay off the public DHT. Other peers then need to be on the local
-    /// network, or connected to by address.
+    /// Stay off the public DHT, and do not ask the router to let peers in from the
+    /// internet. Other peers then need to be on the local network, behind the same
+    /// relay, or connected to by address.
     #[arg(long)]
     pub local_only: bool,
+
+    /// Use a relay to connect to peers whose routers do not let us in, and to let them
+    /// connect to us (repeatable, with one address of each relay). The address ends in
+    /// /p2p/ and the peer ID of the relay, as shown by "relay".
+    #[arg(long, value_name = "ADDRESS")]
+    pub relay: Vec<Multiaddr>,
 
     /// Accept all files from this peer ID without asking (repeatable).
     /// Other files are refused unless a terminal or attached view can ask.

@@ -1,13 +1,16 @@
 //! Transfers files between real nodes in this process.
 
 use cipherstream::{
-    AppConfig, DomainResult, LibP2pNetworkService,
+    Access, AppConfig, DomainResult, LibP2pNetworkService,
     file_transfer::{
-        AcceptPolicy, Access, Direction, Folder, FolderState, FoundFile, OwnFile, Transfer,
-        TransferState, Transfers,
+        AcceptPolicy, Direction, Folder, FolderState, FoundFile, OwnFile, Transfer, TransferState,
+        Transfers,
         files::{ChunkHashes, SourceFile},
     },
-    infrastructure::{data_dir::DataDir, network::IncomingRequest},
+    infrastructure::{
+        data_dir::DataDir,
+        network::{IncomingRequest, Relay},
+    },
     node::Node,
     protocol::{
         CHUNK_SIZE, ContentId, DataReply, DataRequest, MAX_FILE_SIZE, Offer, OfferReply, Query,
@@ -51,7 +54,7 @@ fn config(dir: &Path, port: u16) -> Arc<AppConfig> {
         download_directory: dir.join("downloads"),
         ..AppConfig::default()
     };
-    config.network.bootstrap_peers.clear();
+    config.network.stay_local();
     config.network.local_discovery = false;
     Arc::new(config)
 }
@@ -200,7 +203,8 @@ async fn address(network: &LibP2pNetworkService) -> Multiaddr {
     let address = async {
         loop {
             // Becomes known shortly after the node has started
-            if let Some(addr) = network.status().await.unwrap().addresses.first() {
+            let addresses = network.status().await.unwrap().addresses;
+            if let Some(addr) = addresses.iter().find(|addr| addr.contains("/tcp/")) {
                 return addr.parse().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -248,6 +252,63 @@ async fn files_arrive_as_they_were_sent() {
     let downloads = receiver.downloads();
     assert_eq!(downloads.len(), sizes.len(), "{downloads:?}");
     assert!(downloads.iter().all(|name| !name.starts_with('.')));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_can_be_sent_through_a_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = DataDir::open(dir.path()).unwrap();
+    let id = data_dir.identity().unwrap().public().to_peer_id();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let relay = Relay::new(port, &Access::Everyone, data_dir).unwrap();
+    let _relay = tokio::spawn(relay.run());
+    let relay: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{id}")
+        .parse()
+        .unwrap();
+
+    let peer = async |policy| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Arc::unwrap_or_clone(config(dir.path(), 0));
+        config.network.relays = vec![relay.clone()];
+        // This leaves no room for a direct connection
+        config.network.max_connections = 2;
+        let data_dir = DataDir::open(dir.path()).unwrap();
+        let node = Node::start(Arc::new(config), data_dir, policy)
+            .await
+            .unwrap();
+        let id = node.network().local_peer_id();
+        let addr = relay
+            .clone()
+            .with(Protocol::P2pCircuit)
+            .with(Protocol::P2p(id));
+        Peer { node, addr, dir }
+    };
+    let (sender, receiver) = (peer(ask()).await, peer(everyone()).await);
+    let contents = contents(20 * CHUNK_SIZE + 1);
+    let file = sender.file("a.bin", &contents);
+    // The receiver may not have reached the relay yet
+    let send = async || {
+        let send = sender.transfers().send(file.clone(), receiver.addr.clone());
+        send.await.ok()
+    };
+    let id = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match send().await {
+                Some(id) => return id,
+                None => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    });
+    let sent = sender.end_of(id.await.unwrap()).await;
+    assert_eq!(sent.state, TransferState::Done);
+    let received = receiver.offered(1).await;
+    assert!(fs::read(received.path.unwrap()).unwrap() == contents);
+    let peers = sender.node.network().peers().await.unwrap();
+    let mut peers = peers.iter().filter(|peer| peer.id == receiver.id());
+    assert!(peers.next().unwrap().relayed);
 }
 
 #[tokio::test(flavor = "multi_thread")]

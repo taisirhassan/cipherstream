@@ -1,6 +1,9 @@
 //! The task that owns the swarm. Everything else sends it commands.
 
-use super::addresses::{peer_id_of, update_addresses};
+mod connecting;
+
+use self::connecting::Connecting;
+use super::addresses::{is_tcp, peer_id_of, update_addresses};
 use super::behaviour::{
     CipherStreamBehaviour, CipherStreamBehaviourEvent, Kademlia, PROTOCOL_VERSION,
 };
@@ -17,9 +20,10 @@ use libp2p::{
         self, InboundRequestId, OutboundFailure, OutboundRequestId, ResponseChannel,
     },
     swarm::{
-        ConnectionId, SwarmEvent,
+        ConnectionId, NetworkBehaviour, SwarmEvent,
         dial_opts::{DialOpts, PeerCondition},
     },
+    upnp,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -63,6 +67,16 @@ pub(super) enum NetworkCommand {
     AddKademliaAddress(PeerId, Multiaddr, Reply<()>),
 }
 
+struct Connection {
+    peer_id: PeerId,
+    /// The address, if it was us who connected
+    dialed: Option<Multiaddr>,
+    /// Whether it goes through a relay
+    relayed: bool,
+    /// Whether the peer has said what it is
+    identified: bool,
+}
+
 /// Owns the swarm and handles all of its commands and events
 pub(super) struct SwarmTask {
     swarm: Swarm<CipherStreamBehaviour>,
@@ -75,16 +89,13 @@ pub(super) struct SwarmTask {
     answers: HashSet<InboundRequestId>,
     /// Whether joining the DHT has been started, or is not wanted
     bootstrapped: bool,
-    /// The open connections, with the address if it was us who connected
-    connections: HashMap<ConnectionId, (PeerId, Option<Multiaddr>)>,
+    /// The open connections
+    connections: HashMap<ConnectionId, Connection>,
     /// Peers that currently announce themselves on the local network
     local_peers: HashMap<PeerId, Vec<Multiaddr>>,
     /// Connected peers that run CipherStream
     cipherstream_peers: HashSet<PeerId>,
-    /// Callers waiting for a connection they asked for
-    dials: HashMap<ConnectionId, Reply<PeerId>>,
-    /// Callers waiting for the DHT to find the peer they want to connect to
-    lookups: HashMap<kad::QueryId, (PeerId, Reply<PeerId>)>,
+    connecting: Connecting,
     /// Keeps other nodes from using our identity until the swarm is gone. Hence
     /// this comes after it, as fields are dropped in order.
     _data_dir: Option<Arc<DataDir>>,
@@ -93,6 +104,7 @@ pub(super) struct SwarmTask {
 impl SwarmTask {
     pub(super) fn new(
         swarm: Swarm<CipherStreamBehaviour>,
+        relays: Vec<Multiaddr>,
         event_tx: broadcast::Sender<NetworkEvent>,
         request_tx: mpsc::Sender<IncomingRequest>,
         data_dir: Option<Arc<DataDir>>,
@@ -108,8 +120,7 @@ impl SwarmTask {
             connections: HashMap::new(),
             local_peers: HashMap::new(),
             cipherstream_peers: HashSet::new(),
-            dials: HashMap::new(),
-            lookups: HashMap::new(),
+            connecting: Connecting::new(relays),
             _data_dir: data_dir,
         }
     }
@@ -123,6 +134,7 @@ impl SwarmTask {
                     self.handle_command(command);
                 }
                 event = self.swarm.select_next_some() => self.handle_swarm_event(event),
+                Some(timer) = self.connecting.timers.next() => self.handle_timer(timer),
             }
         }
     }
@@ -138,7 +150,7 @@ impl SwarmTask {
                 let _ = reply.send(Ok(self.list_peers()));
             }
             NetworkCommand::ListAddresses(reply) => {
-                let _ = reply.send(Ok(self.swarm.listeners().cloned().collect()));
+                let _ = reply.send(Ok(self.own_addresses()));
             }
             NetworkCommand::Offer(peer_id, offer, outcome) => {
                 let offers = &mut self.swarm.behaviour_mut().offers;
@@ -230,83 +242,12 @@ impl SwarmTask {
         Ok(())
     }
 
-    /// Connect to the peer at `addr`, or if that is only a peer ID, to wherever
-    /// the peer can be found
-    fn connect(&mut self, addr: Multiaddr, reply: Reply<PeerId>) {
-        let Some(peer_id) = peer_id_of(&addr) else {
-            let connected = self.connections.values().find(|(peer_id, dialed)| {
-                let addr = addr.clone().with(Protocol::P2p(*peer_id));
-                dialed.as_ref() == Some(&addr)
-            });
-            if let Some((peer_id, _)) = connected {
-                let _ = reply.send(Ok(*peer_id));
-                return;
-            }
-            let dial = DialOpts::unknown_peer_id().address(addr);
-            return self.dial(dial.allocate_new_port().build(), reply);
-        };
-
-        if peer_id == *self.swarm.local_peer_id() {
-            let _ = reply.send(Err("This is the peer ID of this node itself".into()));
-        } else if self.swarm.is_connected(&peer_id) {
-            let _ = reply.send(Ok(peer_id));
-        } else if addr.iter().count() > 1 {
-            self.dial_peer(peer_id, vec![addr], reply);
-        } else if let Some(addresses) = self.local_peers.get(&peer_id) {
-            self.dial_peer(peer_id, addresses.clone(), reply);
-        } else if let Ok(kademlia) = self.kademlia() {
-            info!("Looking up the address of {}", peer_id);
-            let query = kademlia.get_closest_peers(peer_id);
-            self.lookups.insert(query, (peer_id, reply));
-        } else {
-            let error = format!("{peer_id} is not on the local network, so its address is needed");
-            let _ = reply.send(Err(error.into()));
-        }
-    }
-
-    fn dial_peer(&mut self, peer_id: PeerId, addresses: Vec<Multiaddr>, reply: Reply<PeerId>) {
-        let dial = DialOpts::peer_id(peer_id)
-            // An attempt already in progress could be to addresses that do not work
-            .condition(PeerCondition::Always)
-            .addresses(addresses)
-            // See `handle_mdns_event`
-            .allocate_new_port();
-        self.dial(dial.build(), reply);
-    }
-
-    /// Dial, and answer once the outcome is known
-    fn dial(&mut self, dial: DialOpts, reply: Reply<PeerId>) {
-        let connection_id = dial.connection_id();
-        match self.swarm.dial(dial) {
-            Ok(()) => {
-                self.dials.insert(connection_id, reply);
-            }
-            Err(e) => {
-                let _ = reply.send(Err(format!("Failed to connect: {e}").into()));
-            }
-        }
-    }
-
-    /// Continue connecting to a peer whose address was looked up in the DHT
-    fn finish_lookup(&mut self, query: kad::QueryId, found: &[kad::PeerInfo]) {
-        let Some((peer_id, reply)) = self.lookups.remove(&query) else {
-            return;
-        };
-        if self.swarm.is_connected(&peer_id) {
-            // Queries talk to the peers that they find
-            let _ = reply.send(Ok(peer_id));
-        } else if let Some(peer) = found.iter().find(|p| p.peer_id == peer_id) {
-            self.dial_peer(peer_id, peer.addrs.clone(), reply);
-        } else {
-            let _ = reply.send(Err(format!("Could not find an address of {peer_id}").into()));
-        }
-    }
-
     fn list_peers(&self) -> Vec<PeerStatus> {
         let mut peers: HashMap<PeerId, Vec<&Multiaddr>> = HashMap::new();
         // Addresses that worked come first
-        for (peer_id, addr) in self.connections.values() {
-            peers.entry(*peer_id).or_default().extend(addr);
+        for connection in self.connections.values() {
+            let known = peers.entry(connection.peer_id).or_default();
+            known.extend(&connection.dialed);
         }
         for (peer_id, addresses) in &self.local_peers {
             let known = peers.entry(*peer_id).or_default();
@@ -318,12 +259,16 @@ impl SwarmTask {
         }
         let mut peers: Vec<PeerStatus> = peers
             .into_iter()
-            .map(|(peer_id, addresses)| PeerStatus {
-                id: peer_id.to_string(),
-                addresses: addresses.iter().map(ToString::to_string).collect(),
-                connected: self.swarm.is_connected(&peer_id),
-                local: self.local_peers.contains_key(&peer_id),
-                cipherstream: self.cipherstream_peers.contains(&peer_id),
+            .map(|(peer_id, addresses)| {
+                let connected = self.swarm.is_connected(&peer_id);
+                PeerStatus {
+                    id: peer_id.to_string(),
+                    addresses: addresses.iter().map(ToString::to_string).collect(),
+                    connected,
+                    relayed: connected && !self.has_direct_connection(&peer_id),
+                    local: self.local_peers.contains_key(&peer_id),
+                    cipherstream: self.cipherstream_peers.contains(&peer_id),
+                }
             })
             .collect();
         peers.sort_by(|a, b| a.id.cmp(&b.id));
@@ -331,18 +276,8 @@ impl SwarmTask {
     }
 
     fn listen(&mut self, port: u16) -> DomainResult<()> {
-        // libp2p shares its port with any other libp2p node of the same user, so
-        // two nodes would each get some of the connections. A plain socket does
-        // not share, and fails if the port is taken.
-        std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
-            .map_err(|e| format!("Failed to listen on port {port}: {e}"))?;
-
-        let addr = Multiaddr::from(std::net::Ipv4Addr::UNSPECIFIED).with(Protocol::Tcp(port));
-        self.swarm.listen_on(addr).map_err(|e| match e {
-            // `TransportError` itself does not display the underlying cause
-            TransportError::Other(e) => format!("Failed to listen on port {port}: {e}"),
-            e => format!("Failed to listen on port {port}: {e}"),
-        })?;
+        listen_on_all(&mut self.swarm, port)?;
+        self.use_relays();
         Ok(())
     }
 
@@ -372,15 +307,19 @@ impl SwarmTask {
                 num_established,
                 ..
             } => {
-                let addr = endpoint.is_dialer().then(|| {
+                let dialed = endpoint.is_dialer().then(|| {
                     // The peer ID is missing if we did not know who would answer
                     let addr = endpoint.get_remote_address().clone();
                     addr.with_p2p(peer_id).unwrap_or_else(|addr| addr)
                 });
-                self.connections.insert(connection_id, (peer_id, addr));
-                if let Some(reply) = self.dials.remove(&connection_id) {
-                    let _ = reply.send(Ok(peer_id));
-                }
+                let connection = Connection {
+                    peer_id,
+                    dialed,
+                    relayed: endpoint.is_relayed(),
+                    identified: false,
+                };
+                self.connections.insert(connection_id, connection);
+                self.connection_opened(peer_id, connection_id);
                 if num_established.get() == 1 {
                     info!("Connected to peer: {}", peer_id);
                     self.emit(NetworkEvent::PeerConnected(peer_id));
@@ -396,8 +335,18 @@ impl SwarmTask {
                 if num_established == 0 {
                     info!("Disconnected from peer: {}", peer_id);
                     self.cipherstream_peers.remove(&peer_id);
+                    self.disconnected(peer_id);
                     self.emit(NetworkEvent::PeerDisconnected(peer_id));
+                } else {
+                    self.connection_closed(peer_id);
                 }
+            }
+            // Only reported for the attempts that we did not start ourselves
+            SwarmEvent::Dialing {
+                peer_id: Some(peer_id),
+                connection_id,
+            } => {
+                self.connecting.dialing.insert(connection_id, peer_id);
             }
             SwarmEvent::OutgoingConnectionError {
                 connection_id,
@@ -407,14 +356,9 @@ impl SwarmTask {
                 // Routine on a public DHT, where many advertised peers are gone
                 let peer = peer_id.map_or("unknown peer".to_string(), |id| id.to_string());
                 debug!("Failed to connect to {peer}: {error}");
-                if let Some(reply) = self.dials.remove(&connection_id) {
-                    let _ = reply.send(match peer_id {
-                        // Another attempt succeeded in the meantime
-                        Some(peer_id) if self.swarm.is_connected(&peer_id) => Ok(peer_id),
-                        _ => Err(format!("Failed to connect: {error}").into()),
-                    });
-                }
+                self.dial_failed(connection_id, peer_id, &error.to_string());
             }
+            SwarmEvent::ListenerClosed { listener_id, .. } => self.listener_closed(listener_id),
             SwarmEvent::Behaviour(event) => match event {
                 CipherStreamBehaviourEvent::Offers(event) => {
                     handle_request_event(
@@ -437,6 +381,11 @@ impl SwarmTask {
                 CipherStreamBehaviourEvent::Ping(event) => self.handle_ping_event(event),
                 CipherStreamBehaviourEvent::Gossipsub(event) => self.handle_gossipsub_event(event),
                 CipherStreamBehaviourEvent::Identify(event) => self.handle_identify_event(event),
+                CipherStreamBehaviourEvent::RelayClient(event) => self.handle_relay_event(event),
+                CipherStreamBehaviourEvent::HolePunching(event) => {
+                    self.handle_hole_punching_event(event)
+                }
+                CipherStreamBehaviourEvent::PortMapping(event) => handle_port_mapping_event(event),
                 CipherStreamBehaviourEvent::Mdns(event) => self.handle_mdns_event(event),
                 CipherStreamBehaviourEvent::Kademlia(event) => self.handle_kademlia_event(event),
             },
@@ -482,8 +431,13 @@ impl SwarmTask {
     /// Handle identify events
     fn handle_identify_event(&mut self, event: identify::Event) {
         match event {
-            identify::Event::Received { peer_id, info, .. } => {
+            identify::Event::Received {
+                peer_id,
+                info,
+                connection_id,
+            } => {
                 debug!("Identified peer {}: {}", peer_id, info.protocol_version);
+                self.identified(peer_id, connection_id);
                 // The connection may be gone again by now
                 if info.protocol_version == PROTOCOL_VERSION && self.swarm.is_connected(&peer_id) {
                     self.cipherstream_peers.insert(peer_id);
@@ -507,7 +461,9 @@ impl SwarmTask {
         match event {
             mdns::Event::Discovered(list) => {
                 let mut discovered: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
-                for (peer_id, addr) in list {
+                // Peers also listen on QUIC, for the sake of routers. On a local network,
+                // TCP is several times faster, and it tells at once if a peer is gone.
+                for (peer_id, addr) in list.into_iter().filter(|(_, addr)| is_tcp(addr)) {
                     discovered.entry(peer_id).or_default().push(addr);
                 }
                 for (peer_id, addresses) in discovered {
@@ -524,12 +480,16 @@ impl SwarmTask {
                     // both dialed from their listening port, TCP would merge the
                     // attempts into one connection with two initiators, and the
                     // handshake would fail. Hence the new port.
-                    let dial = DialOpts::peer_id(peer_id)
+                    let mut dial = DialOpts::peer_id(peer_id)
                         .addresses(addresses)
-                        .allocate_new_port()
-                        .build();
+                        .allocate_new_port();
+                    if !self.has_direct_connection(&peer_id) {
+                        // This is better than going through a relay
+                        dial = dial.condition(PeerCondition::NotDialing);
+                    }
+                    let dial = dial.build();
                     // Fails harmlessly if we are already connected or dialing
-                    if let Err(e) = self.swarm.dial(dial) {
+                    if let Err(e) = self.dial(dial) {
                         debug!("Not dialing {}: {}", peer_id, e);
                     }
                 }
@@ -544,7 +504,9 @@ impl SwarmTask {
                         // It may still be known under another address
                         if known.is_empty() {
                             self.local_peers.remove(&peer_id);
-                            self.swarm.behaviour_mut().limits.remove_peer_id(&peer_id);
+                            if !self.connecting.uses_relay(&peer_id) {
+                                self.swarm.behaviour_mut().limits.remove_peer_id(&peer_id);
+                            }
                         }
                     }
                 }
@@ -615,6 +577,54 @@ impl SwarmTask {
     fn emit(&self, event: NetworkEvent) {
         // Only fails when the service, and with it the receiver, is gone
         let _ = self.event_tx.send(event);
+    }
+}
+
+/// Accept connections by TCP and QUIC on all network interfaces. If `port` is 0, they
+/// get different ones.
+pub(super) fn listen_on_all<B: NetworkBehaviour>(
+    swarm: &mut Swarm<B>,
+    port: u16,
+) -> DomainResult<()> {
+    // libp2p shares its TCP port with any other libp2p node of the same user, so two
+    // nodes would each get some of the connections. A plain socket does not share, and
+    // fails if the port is taken. Do the same for UDP, before anything listens.
+    let any = std::net::Ipv4Addr::UNSPECIFIED;
+    std::net::TcpListener::bind((any, port))
+        .map(drop)
+        .and_then(|()| std::net::UdpSocket::bind((any, port)))
+        .map_err(|e| format!("Failed to listen on port {port}: {e}"))?;
+
+    let any = Multiaddr::from(any);
+    let tcp = any.clone().with(Protocol::Tcp(port));
+    let quic = any.with(Protocol::Udp(port)).with(Protocol::QuicV1);
+    let mut listen = |addr| {
+        swarm.listen_on(addr).map_err(|e| match e {
+            // `TransportError` itself does not display the underlying cause
+            TransportError::Other(e) => format!("Failed to listen on port {port}: {e}"),
+            e => format!("Failed to listen on port {port}: {e}"),
+        })
+    };
+    let listener = listen(tcp)?;
+    if let Err(e) = listen(quic) {
+        // Somebody else was faster. Do not listen on only one of the two.
+        swarm.remove_listener(listener);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn handle_port_mapping_event(event: upnp::Event) {
+    match event {
+        upnp::Event::NewExternalAddr { external_addr, .. } => {
+            info!("The router passes on connections from the internet to {external_addr}");
+        }
+        upnp::Event::ExpiredExternalAddr { external_addr, .. } => {
+            info!("The router no longer passes on connections to {external_addr}");
+        }
+        upnp::Event::GatewayNotFound | upnp::Event::NonRoutableGateway => {
+            info!("The router does not pass on connections from the internet");
+        }
     }
 }
 

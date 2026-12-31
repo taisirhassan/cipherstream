@@ -24,12 +24,14 @@ impl Drop for TestNode {
 }
 
 impl TestNode {
-    /// Start a node and wait until it accepts connections
     fn start(dir: &Path, options: &[&str]) -> Self {
+        Self::run(dir, &[&START, options].concat())
+    }
+
+    fn run(dir: &Path, args: &[&str]) -> Self {
         let mut process = cipherstream(dir)
             .env("RUST_LOG", "info,libp2p_swarm=warn")
-            .args(START)
-            .args(options)
+            .args(args)
             .stdout(Stdio::piped())
             .spawn()
             .expect("Failed to start node");
@@ -267,6 +269,35 @@ fn files_can_be_shared_and_got() {
     assert_eq!(run(second, &["unshare", file]).unwrap().trim(), done);
     let error = run(second, &["get", file]).unwrap_err();
     assert!(error.contains("None of the peers"), "{error}");
+}
+
+#[test]
+fn nodes_can_use_a_relay() {
+    let (relay_dir, first) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (relay_dir, first) = (relay_dir.path(), first.path());
+    assert!(run(relay_dir, &["relay", "--port", "0"]).is_err());
+
+    // The relay has to know the peer ID before the node uses it
+    let node = TestNode::start(first, &[]);
+    let id = node.wait_for("Local peer id: ");
+    drop(node);
+    let relay = TestNode::run(relay_dir, &["relay", "--port", "0", "--allow", &id]);
+    let address = relay.wait_for("Relay address: ");
+
+    let node = TestNode::start(first, &["--relay", &address]);
+    node.wait_for("Peers can connect through the relay ");
+    // Nodes on the same computer find each other without this, so that it leads to the
+    // node is tested elsewhere
+    let relayed = format!("{address}/p2p-circuit/p2p/{id}");
+    let status = run(first, &["status"]).unwrap();
+    assert!(status.contains(&relayed), "{status}");
+
+    // They would have the same peer ID
+    assert!(run(relay_dir, &START).is_err());
+    drop(node);
+    let incomplete = address.split("/p2p/").next().unwrap();
+    let error = run(first, &[&START[..], &["--relay", incomplete]].concat()).unwrap_err();
+    assert!(error.contains("Not the address of a relay"), "{error}");
 }
 
 /// Wait until the only folder of the node that is running in `dir` is like this
