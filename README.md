@@ -54,7 +54,7 @@ Keep `identity.key` private.
 
 These examples use the default data directory, `~/.cipherstream`.
 Run `cipherstream start --local-only` on both computers. This disables
-the public DHT. LAN discovery and direct connections still work.
+the public DHT and UPnP. LAN discovery and direct connections still work.
 
 Find Bob with `cipherstream peers` in another terminal. Replace `PEER`
 with his peer ID or a reachable address from his `cipherstream status`.
@@ -76,14 +76,67 @@ type `y 12` to accept or `n 12` to refuse. From another terminal, run
 - `cipherstream transfers` lists active and recent transfers. Use the local
   ID with `cipherstream cancel ID`, or press **Ctrl-C** during `send`.
 
+## Connect over the internet
+
+`cipherstream start` listens on TCP and QUIC (UDP) on port 8000 by default.
+It asks the router to forward ports using UPnP and uses the public DHT
+to find peers by ID. `--local-only` turns off both. You can still use
+a relay.
+
+If neither router lets the other peer in, run a relay on a server both
+can reach, or on a home computer with port forwarding. Open port 8000
+for both TCP and UDP. Get Alice's and Bob's peer IDs from
+`cipherstream status` on each computer.
+
+```sh
+cipherstream relay --allow ALICE_ID --allow BOB_ID
+```
+
+Both peers need permission to use the relay. This gives them no access
+to shared files. **Using `--public` instead lets anyone use your bandwidth.**
+If a node runs on the same computer, give the relay its own `--data-dir`
+and use a different `--port` for the node.
+
+The relay prints `Relay address: ...` for its network interfaces.
+Behind a router or in many clouds, replace the private address with
+the public IP address or use `/dns/relay.example.org` in place of
+`/ip4/IP`. Keep the relay's peer ID at the end.
+
+Start both nodes with one address for the relay. Try QUIC first.
+
+```sh
+cipherstream start --local-only --relay /ip4/IP/udp/8000/quic-v1/p2p/RELAY_ID
+```
+
+If UDP is blocked, use `/ip4/IP/tcp/8000/p2p/RELAY_ID` instead.
+Once Bob's node has registered with the relay, Alice needs only Bob's ID.
+
+```sh
+cipherstream send notes.txt --to BOB_ID
+```
+
+The nodes try to switch to a direct connection. While they still use
+the relay, `cipherstream peers` shows `via relay`. If Alice didn't start
+with `--relay`, she can use the full address containing `/p2p-circuit`
+from Bob's `cipherstream status` instead of his ID. The relay must still
+allow her.
+
+All tests run on one computer. We haven't tested real home routers.
+
 ## Share and download files
 
-**Anyone who connects can find and download shared files without asking.**
-Use `send` for one recipient.
+**Choose who can download without asking.** For `share`, `folder share`
+and `get --share`, use `--allow PEER_ID` once per peer or `--public` for
+everyone who connects. Find Bob's ID in `cipherstream peers` or ask him
+to run `cipherstream status`.
+
+Peers without access can't find the file or tell from your node's
+replies that you share it. Sharing it again replaces the previous choice.
+Anyone who already has a copy can keep it and share it with others.
 
 ```sh
 # Alice
-cipherstream share notes.txt photo.jpg
+cipherstream share notes.txt photo.jpg --allow BOB_ID
 cipherstream shared
 
 # Bob
@@ -96,7 +149,7 @@ Bob's node downloads chunks in parallel from peers with identical files,
 even under different names. It switches sources if a peer disconnects
 or sends bad data.
 
-<img src="docs/media/get.gif" width="820" alt="Bob searches by name and downloads one file from two peers at once.">
+<img src="docs/media/get.gif" width="820" alt="Bob searches by name and downloads a file from two peers who share it with him.">
 
 - `search` asks connected CipherStream peers and locally discovered peers.
   Filter by part of a name, ignoring case. Limits are 256 matches per
@@ -106,10 +159,11 @@ or sends bad data.
 - Repeat `--from PEER` on `search` or `get` to include more peers.
   Each must answer the initial search or the command fails.
 - By default, `get` doesn't add downloads to your shared files.
-  `get FILE_ID --share` republishes the file with the original
-  publisher's signature. **If you share your download directory or a
-  folder containing it, files received through `get` or `send` are
-  shared automatically.**
+  `cipherstream get FILE_ID --share --allow CAROL_ID` shares the file
+  with Carol and keeps the original publisher's signature.
+  **If you share your download directory or a folder containing it,
+  peers with access to that folder can also get files you receive
+  through `get` or `send`.**
 - `share` leaves files in place. Matching paths or contents replace the
   previous entry. Changed or missing files become unavailable and
   `shared` flags them. After edits, rerun `share`. To stop sharing,
@@ -135,12 +189,14 @@ seven days of inactivity. **Ctrl-C during `get` discards the partial file.**
 
 ## Share and sync folders
 
-**Any connected peer who knows the shared name can copy current and
-future files without asking.** Omit `--name` to use the folder name.
+**Allowed peers who know the shared name can copy current and future
+files without asking.** Omit `--name` to use the folder name. Share the
+folder again under the same name to change who can sync it. Removing
+access stops updates and leaves existing copies in place.
 
 ```sh
 # Alice shares an existing folder
-cipherstream folder share notes --name team
+cipherstream folder share notes --name team --allow BOB_ID
 
 # Bob uses Alice's peer ID or address
 cipherstream folder sync PEER team notes-copy
@@ -151,7 +207,7 @@ cipherstream folder list
 Updates usually arrive within 30 seconds. Files modified in the last two
 seconds wait another scan. Pauses here are shortened.
 
-<img src="docs/media/folder.gif" width="820" alt="Bob syncs Alice's shared folder. Her next edit appears in his copy.">
+<img src="docs/media/folder.gif" width="820" alt="Alice shares a folder with Bob using --allow. Her next edit appears in his copy.">
 
 - **Edits.** Sync replaces only unchanged copies. Local edits and different
   existing files stay. Move yours aside for the shared version. Avoid
@@ -222,9 +278,11 @@ DHT via IPFS bootstrap peers. File searches go directly to peers.
 `peers --all` includes DHT connections. Identify reports peer capabilities.
 Ping detects lost connections.
 
-`cipherstream connect PEER` reuses connections. It queries the DHT
-only for IDs without known local addresses. Failed local connections
-don't trigger lookups.
+`cipherstream connect PEER` reuses an existing connection. For a peer ID,
+it tries known local addresses, then configured relays, then the DHT
+if enabled. If one fails, it tries the next. For an explicit address,
+it tries only that address. Nodes use TCP for peers discovered by mDNS
+because it was faster in local tests.
 
 ### Download verification
 
@@ -242,8 +300,15 @@ flowchart LR
 
 ### Security
 
-Noise authenticates and encrypts TCP connections. Yamux multiplexes streams.
-Peers see your address. CipherStream doesn't encrypt files on disk.
+TCP uses Noise and QUIC uses TLS 1.3. Both encrypt traffic and authenticate
+peer IDs. A relay can see who connects to whom and how much data passes
+between them, but it can't read the contents.
+
+**UPnP is on by default.** If your router grants the request, peers can
+connect from the internet. Use `start --local-only` to skip the request
+and stay off the public DHT.
+
+Peers can see your address. CipherStream doesn't encrypt files on disk.
 Publishers sign the IDs, names and sizes of individually shared files.
 Folder listings have no publisher signature. A valid signature doesn't
 guarantee safe contents. Only `send` asks permission by default.
@@ -267,11 +332,12 @@ CipherStream is under development and hasn't had an external audit.
 
 Each layer uses only the ones above it in this list.
 
-- [Core](src/core/) provides cryptographic helpers and the common error type.
+- [Core](src/core/) defines `Access`, cryptographic helpers and the common
+  error type.
 - [Protocol](src/protocol/) defines the messages exchanged by nodes, how
   they are encoded and the limits on their size and number.
 - [Infrastructure](src/infrastructure/) manages libp2p connections,
-  configuration and the node's data directory.
+  configuration and the node's data directory. It also runs the relay.
 - [File transfers](src/file_transfer/) handle offers, sharing, search,
   downloads from several peers and folder sync.
 - [Node](src/node.rs) starts the network and transfers.
@@ -296,7 +362,7 @@ cargo test --locked --test integration_test -- --ignored
 <details>
 <summary>Rust examples</summary>
 
-Start with a temporary identity and Kademlia disabled. Set
+Start with a temporary identity and both Kademlia and UPnP disabled. Set
 `config.network.local_discovery = false` to disable mDNS. Gossipsub
 publishing requires another connected subscriber.
 
@@ -307,7 +373,7 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> DomainResult<()> {
     let mut config = AppConfig::default();
-    config.network.bootstrap_peers.clear();
+    config.network.stay_local();
     let network = LibP2pNetworkService::new(Arc::new(config)).await?;
     network.start(0).await?;
     network.subscribe_topic("updates").await?;

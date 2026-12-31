@@ -16,6 +16,25 @@ It sends a file by peer ID and checks the contents on the receiver.
 cargo test --locked --test integration_test -- --ignored --nocapture
 ```
 
+## Connections over the internet
+
+All tests run on one computer. They don't cover real home routers.
+
+- [Relay tests](../src/infrastructure/network/relay.rs) check that peers
+  switch to a direct connection and can immediately exchange a request
+  and reply. They also cover a later switch over TCP, staying on the
+  relay when a direct connection fails, who can use the relay and
+  reconnecting after it restarts.
+- [Connection tests](../src/infrastructure/network/swarm/connecting.rs)
+  start with a stale local address. They check that a working relay can
+  still reach the peer and that waiting for a silent relay ends.
+- `files_can_be_sent_through_a_relay` in `file_transfer_test.rs` sends
+  a file just over 20 MiB, compares the received bytes and checks that
+  the connection still uses the relay.
+- `nodes_can_use_a_relay` in `integration_test.rs` starts a separate
+  relay process and checks that the node lists its relay address in
+  `status`.
+
 ## Transfers and commands
 
 [`file_transfer_test.rs`](file_transfer_test.rs) runs nodes in one process
@@ -26,6 +45,11 @@ changes, and whether sharing a download preserves the publisher. One test
 starts a download from three peers, stops the publisher and compares the
 finished file with the original. Other tests cover incorrect file details
 and chunks, and a source that comes back.
+
+`only_those_who_are_allowed_get_what_is_shared` checks searches, downloads,
+folder listings, hashes and chunks before and after a restart. It changes
+who has access and checks that a peer that loses access keeps its copy
+but gets no more updates.
 
 The folder tests in the same file check that a copy gets new and changed
 files and keeps local edits. They check that a file deleted at the source
@@ -43,6 +67,8 @@ directory and transfer listings. It also checks `share`, `shared`,
 runs `folder share`, `folder sync`, `folder list` and `folder remove`.
 It checks that a nested file arrives, that an unknown folder name and a
 duplicate sync fail, and that stopping leaves both files in place.
+The command tests also check missing and conflicting access options,
+repeated `--allow`, switching to `--public` and who appears in `shared`.
 The mDNS test above is in this file.
 
 ## Other files in `tests/`
@@ -68,7 +94,7 @@ view. `cargo test --locked --doc` compiles the Rust examples in the README.
 | `file_transfer/files.rs` | File IDs, chunk hashes, partial downloads, cleanup and preserving a different file with the same size and modification time. |
 | `file_transfer/folders.rs` | Hidden and recently changed files, invalid paths, detecting local edits and recognizing files copied just before a restart. |
 | `file_transfer/folders/store.rs` | Remembering folders across restarts, dates before 1970 and forgetting removed folders. |
-| `file_transfer/index.rs` | Searches, changes to shared files and reopening the index after a restart. |
+| `file_transfer/index.rs` | Files hidden from a peer do not count toward its search limit. Also checks changes to shared files and reopening the index after a restart. |
 | `file_transfer/fetch.rs` | How requests are split among simulated peers, limits on outstanding requests and recovery from slow, lost or incorrect replies. |
 | `file_transfer/service/`, `file_transfer/history.rs` | Retries, cancellation, time to answer offers and which answers and transfer IDs survive a restart. |
 | `infrastructure/`, `node.rs` | Configuration, identity, directory locking, network connections, request limits and messaging. |
